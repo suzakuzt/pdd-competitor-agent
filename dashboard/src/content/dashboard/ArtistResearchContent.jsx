@@ -9,7 +9,7 @@ function ExternalLink({source,children}){
  return href?<a href={href} target="_blank" rel="noopener noreferrer">{children||source.label||'公开入口'} ↗</a>:<span>{children||source?.label||'入口地址待核验'}</span>;
 }
 function SourceDetail({source}){
- return <div className="artist-source-detail"><strong><ExternalLink source={source}/></strong><dl><dt>核验状态</dt><dd>{evidenceText(source.verification)}</dd><dt>名称 / 认证依据</dt><dd><pre>{evidenceText(source.basis)}</pre></dd><dt>检查日期</dt><dd>{source.date_checked||'未记录'}</dd><dt>用途</dt><dd>{source.purpose||'仅查阅公开工作动态，具体活动与授权另行核实'}</dd></dl></div>;
+ return <div className="artist-source-detail"><strong><ExternalLink source={source}/></strong><dl><dt>核验状态</dt><dd>{evidenceText(source.verification)}</dd><dt>名称 / 认证依据</dt><dd><p className="business-details-text">{evidenceText(source.basis)}</p></dd><dt>检查日期</dt><dd>{source.date_checked||'未记录'}</dd><dt>用途</dt><dd>{source.purpose||'仅查阅公开工作动态，具体活动与授权另行核实'}</dd></dl></div>;
 }
 
 export function ArtistResearchContent({shopId,onDrilldown}){

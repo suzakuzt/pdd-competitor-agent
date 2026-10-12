@@ -11,6 +11,7 @@ from copy import deepcopy
 from datetime import datetime
 import hashlib
 import json
+import io
 import math
 from pathlib import Path
 import re
@@ -18,6 +19,28 @@ from urllib.parse import urlsplit
 
 
 MAX_INTEGER = 2**53 - 1
+# Local delivery snapshots include large history/chart payloads. Keep a finite
+# file budget while indexing only the nine reviewed queries used by this Agent.
+MAX_REVIEWED_SNAPSHOT_BYTES = 1024 * 1024 * 1024
+AGENT_QUERY_NAMES = ('runs','observations','image_assets','competitor_shops',
+                     'artist_watchlist','new_arrival_summary','new_arrival_items',
+                     'trend_signals','trend_signal_summary')
+
+
+class _HashedSnapshotReader(io.RawIOBase):
+    def __init__(self, stream):
+        self.stream, self.digest, self.byte_count = stream, hashlib.sha256(), 0
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        count = self.stream.readinto(buffer)
+        self.byte_count += count
+        if self.byte_count > MAX_REVIEWED_SNAPSHOT_BYTES:
+            raise ValueError('Reviewed snapshot exceeds 1 GiB')
+        self.digest.update(memoryview(buffer)[:count])
+        return count
 LIMITATIONS = [
     '结果是一条条原始卡片观察，不是唯一商品或SKU；同标题、图片不合并，销量不相加。',
     '已拼/已抢件按同一指标筛选比较，原标签独立保留；总售等独立参考；缺失和模糊销量未知，不补零。',
@@ -298,12 +321,25 @@ class AgentQuery:
 
     @classmethod
     def from_path(cls, path):
-        data = Path(path).read_bytes()
-        if len(data) > 256 * 1024 * 1024:
-            raise ValueError('Reviewed snapshot exceeds 256 MiB')
+        path = Path(path)
+        if path.stat().st_size > MAX_REVIEWED_SNAPSHOT_BYTES:
+            raise ValueError('Reviewed snapshot exceeds 1 GiB')
         def invalid_constant(value):
             raise ValueError(f'Nonfinite JSON constant: {value}')
-        return cls(json.loads(data.decode('utf-8-sig'), parse_constant=invalid_constant), source_sha256=hashlib.sha256(data).hexdigest())
+        # Hash precisely the same bytes decoded as JSON, including a possible
+        # UTF-8 BOM. Do not hold a second whole binary copy or retain unrelated
+        # chart/history payloads in the cached query engine.
+        with path.open('rb') as stream:
+            reader = _HashedSnapshotReader(stream)
+            with io.TextIOWrapper(io.BufferedReader(reader), encoding='utf-8-sig') as text:
+                snapshot = json.load(text, parse_constant=invalid_constant)
+            digest = reader.digest.hexdigest()
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get('queries'), dict):
+            raise ValueError('Expected reviewed dashboard snapshot with queries')
+        selected = {name: snapshot['queries'][name] for name in AGENT_QUERY_NAMES if name in snapshot['queries']}
+        snapshot_id, generated_at = snapshot.get('id'), snapshot.get('generatedAt')
+        del snapshot
+        return cls({'id':snapshot_id,'generatedAt':generated_at,'queries':selected}, source_sha256=digest)
 
     def _rows(self, name, optional=False):
         query = self._queries.get(name)

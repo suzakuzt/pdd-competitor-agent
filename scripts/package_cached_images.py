@@ -172,6 +172,7 @@ def package_cached_images(project, snapshot_path, output_dir, *, data_dir=None, 
     if any((output_dir / name).exists() for name in OUTPUT_NAMES):
         raise FileExistsError("An output already exists; choose a fresh directory without overwriting evidence")
     store = load_store(project)
+    image_manifest = importlib.import_module('.image_manifest', store.__package__)
     snapshot, raw, _ = store._read_json(snapshot_path)
     if snapshot.get("status") not in ("complete", "partial"):
         raise ValueError("Snapshot must explicitly declare complete or partial; a batch is not a sealed snapshot")
@@ -239,6 +240,8 @@ def package_cached_images(project, snapshot_path, output_dir, *, data_dir=None, 
                 "snapshotSha256": snapshot_sha, "availableCardImageCount": len(manifest_items),
                 "snapshotCardCount": len(rows), "cardDecisions": card_decisions,
                 "items": sorted(manifest_items, key=lambda item: item["viewOrder"])}
+    manifest, proof_members = image_manifest.project_cache_provenance(manifest, source_hashes)
+    manifest_payload = image_manifest.serialize_manifest(manifest)
     queue = {"schemaVersion": 1, "snapshotSha256": snapshot_sha,
              "observationWindow": {"fromUtc": snapshot["observedFrom"], "toUtc": snapshot["observedTo"]},
              "automaticRetryAllowed": False, "networkRequestsMade": 0,
@@ -257,13 +260,15 @@ def package_cached_images(project, snapshot_path, output_dir, *, data_dir=None, 
     with tempfile.TemporaryDirectory(prefix="reuse_stage_", dir=output_dir) as stage_name:
         stage = Path(stage_name)
         with zipfile.ZipFile(stage / OUTPUT_NAMES[0], "x", compression=zipfile.ZIP_STORED) as archive:
-            archive.writestr("manifest.json", json_bytes(manifest))
+            archive.writestr("manifest.json", manifest_payload)
+            for name, payload in proof_members.items():
+                archive.writestr(name, payload)
             for digest in sorted(used_assets):
                 asset = assets[digest]
                 archive.writestr(f"images/{digest}.{EXTENSIONS[asset['mime']]}", asset["data"])
         (stage / OUTPUT_NAMES[1]).write_bytes(json_bytes(queue))
         (stage / OUTPUT_NAMES[2]).write_bytes(json_bytes(missing))
-        loaded, _ = store._load_archive(stage / OUTPUT_NAMES[0], rows)
+        loaded, _ = store._load_archive(stage / OUTPUT_NAMES[0], rows, snapshot_sha=snapshot_sha)
         states, _ = store._load_queue(stage / OUTPUT_NAMES[1], snapshot, rows)
         if len(loaded) != len(manifest_items) or any(not states[item["viewOrder"]]["previousAttemptBlocked"] for item in blocked_items):
             raise ValueError("Importer validation does not reproduce reuse or blocked bindings")

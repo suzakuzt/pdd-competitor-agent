@@ -1,3 +1,4 @@
+import {userMessage} from './business-presentation.js';
 export const HEAT_QUERY_IDS=['artist_heat_people','artist_heat_history','artist_heat_summary','artist_heat_sources'];
 export const HEAT_FILTERS={search:'',discovery:'new',followedOnly:false};
 export function emptyHeatPreferences(){return {version:1,follows:[],people:{},manual:[]};}
@@ -28,7 +29,7 @@ export function heatEvidenceScope(queries,people){
 }
 export function reviewedHeatSource(queries,component,queryId=component?.queryId){if(!component||!(component.queryIds||[component.queryId]).includes(queryId)||!queries[queryId])return null;return {query:queries[queryId],rows:component.sourceRowsByQuery?.[queryId]??(queryId===component.queryId?component.sourceRows:undefined)??[],filters:component.scopeFilters||[]};}
 export function validateHeatQueries(queries){if(!queries||HEAT_QUERY_IDS.some(id=>!queries[id]||!Array.isArray(queries[id].rows)||!queries[id].source))throw new Error('公开榜单数据响应不完整，保留已有显示。');return Object.fromEntries(HEAT_QUERY_IDS.map(id=>[id,queries[id]]));}
-async function apiJson(response){let body;try{body=await response.json();}catch{throw new Error('本机公开榜单服务未连接或返回非 JSON；请通过本项目面板服务打开。');}if(!response.ok)throw new Error(body.message||`公开榜单请求失败（HTTP ${response.status}），未更新数据。`);return body;}
+async function apiJson(response){let body;try{body=await response.json();}catch{throw new Error('本机公开榜单服务未连接或未返回有效结果；请通过本项目面板服务打开。');}if(!response.ok)throw new Error(userMessage(body.message,'公开榜单请求未完成，请核对后再操作。'));return body;}
 export async function readHeatData(fetcher){const body=await apiJson(await fetcher('/__pdd_artist_heat_data',{cache:'no-store'}));if(body.status!=='ok')throw new Error(body.message||'公开榜单数据尚不可用。');return validateHeatQueries(body.queries);}
 export async function readHeatStatus(fetcher){const body=await apiJson(await fetcher('/__pdd_artist_heat_status',{cache:'no-store'}));if(!['idle','running','succeeded','failed'].includes(body.status))throw new Error('公开榜单执行状态无法识别。');return body;}
 export async function startHeatRefresh(fetcher){const response=await fetcher('/__pdd_artist_heat_refresh',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});if(response.status===409){const state=await readHeatStatus(fetcher);if(state.status==='running')return state;throw new Error(state.message||'已有榜单任务，请稍后重试。');}const body=await apiJson(response);if(body.status!=='running'&&body.status!=='succeeded')throw new Error(body.message||'后台未确认开始更新，未视作成功。');return body;}

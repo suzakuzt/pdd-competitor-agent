@@ -1,12 +1,19 @@
 import threading
 import time
 import unittest
+from pathlib import Path
+import tempfile
 from pdd_monitor.profit_service import ProfitService, allowed_profit_request
 
 
 class ProfitServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix='pdd_profit_service_')
+        self.addCleanup(self.temporary.cleanup)
+        self.project = Path(self.temporary.name).resolve()
+
     def service(self, publisher=None, **kwargs):
-        return ProfitService('temp-test',publisher or (lambda root:{'status':'built'}),
+        return ProfitService(self.project,publisher or (lambda root:{'status':'built'}),
             validator=kwargs.pop('validator',lambda root,trial:None),
             saver=kwargs.pop('saver',lambda root,trial,revision:{'status':'saved','revision':revision+1}),
             evaluator=kwargs.pop('evaluator',lambda trial:{'result':None}),**kwargs)

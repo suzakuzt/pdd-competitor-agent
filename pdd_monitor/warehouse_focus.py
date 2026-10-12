@@ -1,10 +1,12 @@
 """Whole-catalogue sales classes and explicit, unmerged daily comparison clues."""
 from .sales_metrics import SALES_METRIC_LABELS, same_sales_metric
+from .interest_metrics import INTEREST_FIELDS
 
 from collections import Counter, defaultdict
 from copy import deepcopy
 from datetime import datetime, timedelta
 import hashlib
+import math
 from pathlib import Path
 
 from .history import SHANGHAI, _complete, _exact, _goods_id, _run_time, _time_evidence
@@ -12,14 +14,14 @@ from .warehouse_discovery import DISCOVERY_LIMITATIONS, build_discovery_evidence
 
 
 CATEGORIES = ('yipin_gt10', 'yipin_1to10', 'yipin_zero', 'other_label', 'unknown')
-PERIODS = (('yesterday', 1), ('day_before_yesterday', 2))
+PERIODS = (('previous', None), ('yesterday', 1), ('day_before_yesterday', 2))
 LIMITATIONS = [
     '新品指本店上新栏目全部原卡，不按首次发现或30天年龄筛选；默认本店最近完整且有结束边界的一轮。',
     '互斥分类为单卡精确已拼/已抢>10、1—10、0、其他销量标签、缺失或模糊；不跨卡相加。',
-    '昨天和前天相对所展示完整轮的北京时间日期，分别只取对应日期的最近完整轮；缺基线不借用其他日期。',
+    '默认较前次完整采集日：同店选择更早日期的最近完整轮，缺日跳过且标出实际日期与间隔；昨天和前天仍保留各自明确日期口径。',
     '可靠商品ID须同店、在两轮各自唯一且无身份冲突；同标题同原图在两轮均唯一时仅显示待核验的变化线索，原卡不合并。',
     '变化只比较同销量指标和单位的精确已拼/已抢件数和有序实际观察时间；负差值为异常，不能当作负订单。',
-    '快速增长规则为展示值增加至少10件且增幅至少30%；零基期增至至少10件单列零基期增长，增长率不计算。',
+    '前次采集日比较的快速增长按明确读取间隔折算每24小时，至少10件且复合增幅至少30%；零基期只核对每24小时增加至少10件，未知时刻不标快速增长。区间总增量仍原样保留。',
     '图片就绪数只统计已校验本地图片内容，远程图片URL不代表已经保存或全部可用。',
 ] + DISCOVERY_LIMITATIONS
 
@@ -102,10 +104,13 @@ def _pairs(current, baseline):
     return pairs
 
 
-def _comparison(row, current_run, baseline_run, pair, baseline_date, unavailable, time_evidence=None):
+def _comparison(row, current_run, baseline_run, pair, baseline_date, unavailable, time_evidence=None, *, normalize_growth=False):
     result = dict(baseline_date=baseline_date, baseline_run_id=baseline_run['run_id'] if baseline_run else None,
                   baseline_observation_id=None, baseline_value=None, match_basis=None, status=unavailable,
-                  delta=None, growth_rate=None, rapid_growth=False)
+                  delta=None, growth_rate=None, rapid_growth=False,
+                  comparison_days=(_day(current_run) - _day(baseline_run)).days if baseline_run else None,
+                  interval_days=None, daily_delta=None, daily_growth_rate=None,
+                  rapid_basis='per_24h' if normalize_growth else 'interval_total')
     if unavailable:
         return result
     old, basis, reason = pair
@@ -128,11 +133,22 @@ def _comparison(row, current_run, baseline_run, pair, baseline_date, unavailable
             result.update(status='zero_baseline' if zero else 'comparable', delta=change,
                           growth_rate=None if zero else change / _yipin(old),
                           rapid_growth=change >= 10 and (zero or change * 10 >= _yipin(old) * 3))
+            precise = all(t['precision'] in ('card_read', 'batch_read') and t['lower'] == t['upper']
+                          for t in (old_time, new_time))
+            if precise:
+                days = (new_time['lower'] - old_time['upper']) / 86400
+                exponent = None if zero else math.log1p(change / _yipin(old)) / days
+                rate = math.expm1(exponent) if exponent is not None and exponent < 709 else None
+                result.update(interval_days=days, daily_delta=change / days, daily_growth_rate=rate)
+            if normalize_growth:
+                result['rapid_growth'] = bool(result['daily_delta'] is not None and result['daily_delta'] >= 10
+                                              and result['interval_days'] >= .25
+                                              and (zero or result['daily_growth_rate'] is not None and result['daily_growth_rate'] >= .3 - 1e-12))
     return result
 
 
 def build_warehouse_focus(runs, observations, *, discovery=None):
-    """One current original-card row per shop; exact previous dates never substituted."""
+    """Current original cards with a previous complete date and explicit day views."""
     run_map = {r['run_id']: r for r in runs}
     if len(run_map) != len(runs):
         raise ValueError('Duplicate run identity')
@@ -162,7 +178,7 @@ def build_warehouse_focus(runs, observations, *, discovery=None):
     fields = ('observation_id', 'run_id', 'view_order', 'title', 'goods_id', 'goods_url', 'url', 'price_raw',
               'sales_raw', 'sales_label', 'sales_unit', 'sales_value', 'sales_precision', 'identity_status',
               'observed_at', 'observed_at_precision', 'asset_sha256', 'image_content_status', 'image_url',
-              'image_content_kind', 'image_content_mime', 'image_acquisition_url', 'image_variant_provenance', 'image_original_bytes_verified')
+              'image_content_kind', 'image_content_mime', 'image_acquisition_url', 'image_variant_provenance', 'image_original_bytes_verified') + INTEREST_FIELDS
     for shop, shop_runs in sorted(by_shop.items()):
         ordered = sorted(shop_runs, key=lambda r: (*reversed(_run_time(r)), r['run_id']), reverse=True)
         target = next((r for r in ordered if _complete(r)), ordered[0])
@@ -182,9 +198,14 @@ def build_warehouse_focus(runs, observations, *, discovery=None):
         summary.update(discovery_counts(rows, discovery, date.isoformat()))
         comparisons = {}
         for prefix, days_ago in PERIODS:
-            baseline_date = (date - timedelta(days=days_ago)).isoformat()
-            on_day = [r for r in ordered if _day(r).isoformat() == baseline_date]
-            baseline = next((r for r in on_day if _complete(r)), None)
+            if prefix == 'previous':
+                baseline = next((r for r in ordered if _complete(r) and _day(r) < date), None)
+                baseline_date = _day(baseline).isoformat() if baseline else None
+                on_day = []
+            else:
+                baseline_date = (date - timedelta(days=days_ago)).isoformat()
+                on_day = [r for r in ordered if _day(r).isoformat() == baseline_date]
+                baseline = next((r for r in on_day if _complete(r)), None)
             unavailable = ('target_incomplete' if not _complete(target) else
                            'partial_baseline' if on_day and not baseline else
                            'missing_baseline' if not baseline else None)
@@ -192,6 +213,7 @@ def build_warehouse_focus(runs, observations, *, discovery=None):
             comparisons[prefix] = (baseline, baseline_date, unavailable, pairs)
             summary.update({prefix + '_baseline_date': baseline_date,
                             prefix + '_baseline_run_id': baseline['run_id'] if baseline else None,
+                            prefix + '_comparison_days': (date - _day(baseline)).days if baseline else None,
                             prefix + '_status': unavailable or 'available',
                             prefix + '_confirmed_comparable_count': 0, prefix + '_provisional_comparable_count': 0,
                             prefix + '_rapid_confirmed_count': 0, prefix + '_rapid_provisional_count': 0})
@@ -205,7 +227,8 @@ def build_warehouse_focus(runs, observations, *, discovery=None):
                         identity_basis='verified_goods_id' if reliable else 'independent_card')
             item.update(discovery[row['observation_id']])
             for prefix, (baseline, baseline_date, unavailable, pairs) in comparisons.items():
-                comparison = _comparison(row, target, baseline, pairs.get(row['observation_id']), baseline_date, unavailable, time_evidence)
+                comparison = _comparison(row, target, baseline, pairs.get(row['observation_id']), baseline_date, unavailable, time_evidence,
+                                         normalize_growth=prefix == 'previous')
                 item.update({prefix + '_' + key: value for key, value in comparison.items()})
                 if comparison['status'] in ('comparable', 'zero_baseline'):
                     certainty = 'confirmed' if comparison['match_basis'] == 'confirmed_goods_id' else 'provisional'

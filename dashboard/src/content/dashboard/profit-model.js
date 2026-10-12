@@ -1,3 +1,4 @@
+import {userMessage} from './business-presentation.js';
 export const OPPORTUNITY_LABELS={all:'全部线索',new_candidate:'首见优先',comparable_growth:'可比展示增长',eligible_reference:'历史单卡销量 >10',watch:'待观察'};
 export const TRIAL_STATUS={draft:'草稿',testing:'试品中',paused:'已暂停',closed:'已结束'};
 export const PLAN_FIELDS=[['price','我的计划售价','元 / 每笔订单'],['goods_cost','货品成本','元 / 每笔订单'],['packaging_cost','包装成本','元 / 每笔订单'],['shipping_cost','寄出运费','元 / 每笔订单'],['platform_fee_rate_pct','平台费率','百分数，如 0.6 表示 0.6%'],['platform_fee_fixed','平台固定费','元 / 每笔订单'],['refund_allowance','退款损耗预留','元 / 每笔订单'],['ad_cost_per_order','投放成本','元 / 每笔订单'],['other_cost_per_order','其他成本','元 / 每笔订单'],['tax_cost_per_order','税费预留','元 / 每笔订单'],['fixed_test_cost','本次固定试品成本','元 / 本次试品'],['max_loss_budget','最大可接受亏损','元 / 本次试品'],['target_orders','计划订单数','笔','count'],['review_after_orders','复核订单数','笔','count']];
@@ -40,7 +41,7 @@ export function opportunityDrilldown(row){return {shop_id:row.shop_id,run_id:row
 export function profitEvidence(queries,rows,shopId){const runIds=new Set((queries.runs?.rows||[]).filter(row=>row.shop_id===shopId).map(row=>row.run_id)),ids=new Set(rows.flatMap(row=>row.evidence_observation_ids||[row.observation_id]).map(String)),comparisonIds=new Set(rows.flatMap(row=>row.comparison_item_ids||[])),arrivalIds=new Set(rows.flatMap(row=>row.new_arrival_item_ids||[]));return {observations:(queries.observations?.rows||[]).filter(row=>runIds.has(row.run_id)&&ids.has(String(row.observation_id))),comparison_items:(queries.comparison_items?.rows||[]).filter(row=>runIds.has(row.target_run_id)&&comparisonIds.has(row.comparison_item_id)),new_arrival_items:(queries.new_arrival_items?.rows||[]).filter(row=>row.shop_id===shopId&&arrivalIds.has(row.arrival_item_id))};}
 export function profitScope(shopId,filters=null){return [{field:'shop_id',label:'当前店铺',value:shopId},...(filters?[{field:'priority_key',label:'机会类型',value:OPPORTUNITY_LABELS[filters.priority]},...(filters.search.trim()?[{field:'title',label:'标题 / 人物 / 位置 / 商品 ID 任一匹配',value:filters.search.trim()}]:[]),{field:'observation_id',label:'轮次范围',value:'参考与最新轮的独立原卡；不同轮次不相加销量'}]:[{field:'trial_id',label:'试品范围',value:'当前店铺的独立试品累计期间；不限定拼多多观察轮次，不跨试品合计利润'}])];}
 export function profitReviewedSource(queries,component,queryId=component?.queryId){if(!component||!(component.queryIds||[component.queryId]).includes(queryId)||!queries[queryId])return null;let query=queries[queryId];if(['profit_trials','profit_trial_summary'].includes(queryId)&&query.source?.files){const trialIds=new Set((component.sourceRowsByQuery?.profit_trials||[]).map(row=>row.trial_id).filter(id=>typeof id==='string'&&id));const files=Object.fromEntries(Object.entries(query.source.files).filter(([filename])=>trialIds.has(filename.replaceAll('\\','/').split('/').at(-2))));query={...query,source:{...query.source,files}};}return {query,rows:component.sourceRowsByQuery?.[queryId]??(queryId===component.queryId?component.sourceRows:undefined)??[],filters:component.scopeFilters||[]};}
-async function apiBody(response){let body;try{body=await response.json();}catch{throw new Error('本机试品服务未连接或返回非 JSON；未执行成功。');}if(!response.ok){const message=body.message||body.error||`请求失败（HTTP ${response.status}）`;throw new Error(typeof message==='string'?message:JSON.stringify(message));}return body;}
+async function apiBody(response){let body;try{body=await response.json();}catch{throw new Error('本机试品服务未连接或未返回有效结果；请核对后再操作。');}if(!response.ok){throw new Error(userMessage(body.message||body.error,'试品请求未完成，请核对后再操作。'));}return body;}
 export async function previewProfit(fetcher,trial){const body=await apiBody(await fetcher('/__pdd_profit_preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({trial:trialPayload(trial)})}));if(body.status!=='ok'||!body.analysis||typeof body.analysis!=='object')throw new Error('后台未返回有效计算结果；未使用本地猜测。');return body.analysis;}
 export async function saveProfit(fetcher,trial){const payload=trialPayload(trial),body=await apiBody(await fetcher('/__pdd_profit_save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({trial:payload,expected_revision:payload.revision})}));if(!['running','succeeded'].includes(body.status))throw new Error(body.message||'后台未确认保存任务。');return body;}
 export async function readProfitStatus(fetcher){const body=await apiBody(await fetcher('/__pdd_profit_status',{cache:'no-store'}));if(!['idle','running','succeeded','failed'].includes(body.status))throw new Error('保存状态无法识别，未确认成功。');return body;}
@@ -48,3 +49,23 @@ export function profitSaveCompletion(state,awaiting){if(!awaiting)return {action
 export function profitReloadUrl(href,shopId){const url=new URL(href);url.searchParams.set('pdd_view','profit');if(shopId)url.searchParams.set('pdd_shop',shopId);return url.toString();}
 export function amountLabel(value){return value===null||value===undefined||value===''?'未知':String(value);}
 export function trialExport(row){return JSON.stringify({export_type:'reviewed_profit_trial',scope:'当前已保存试品；用户自填数据，不是平台核实结果',trial:row},null,2);}
+
+export function profitMissingSummary(analysis){
+ const labels={name:'试品名称',shop_id:'对应店铺',observation_id:'来源商品',channel:'经营渠道',own_product_ref:'自家商品',
+  'actual.period_start':'累计开始日期','actual.period_end':'累计结束日期','actual.settlement_complete':'结算状态'};
+ for(const [key,label] of PLAN_FIELDS)labels['plan.'+key]=label;
+ for(const [key,label] of ACTUAL_FIELDS)labels['actual.'+key]=label;
+ for(const [key,label] of CHECK_FIELDS)labels[key]=label.replace('已核验','核验');
+ const keys=[...(analysis.plan_result?.missing_fields||[]),...(analysis.actual_result?.missing_fields||[]),...(analysis.readiness?.missing_fields||[]),...(analysis.readiness?.unconfirmed_checks||[])];
+ const missing=[...new Set(keys.map(key=>labels[key]||'其他待补信息'))];
+ return missing.length?'待补充或核验：'+missing.join('、')+'。':'所需信息已填写；结果仍以你录入的数据为准。';
+}
+export function profitTrialRows(row){
+ return [...PLAN_FIELDS.map(([key,label,unit])=>({name:label,detail:amountLabel(row.plan?.[key])+' · '+unit})),
+  ...ACTUAL_FIELDS.map(([key,label,unit])=>({name:label,detail:amountLabel(row.actual?.[key])+' · '+unit})),
+  {name:'累计期间',detail:(row.actual?.period_start||'未知')+' 至 '+(row.actual?.period_end||'未知')},
+  {name:'结算状态',detail:row.actual?.settlement_complete===true?'已确认结算':row.actual?.settlement_complete===false?'尚未结清':'待确认'},
+  ...CHECK_FIELDS.map(([key,label])=>({name:label,detail:row.checks?.[key]===true?'已核验':row.checks?.[key]===false?'未核验':'待确认'})),
+  {name:'经营渠道',detail:row.channel||'未填写'},{name:'自家商品',detail:row.own_product_ref||'未填写'},
+  {name:'实际凭证',detail:row.actual?.evidence_reference||'未填写'},{name:'备注',detail:row.notes||'未填写'}];
+}

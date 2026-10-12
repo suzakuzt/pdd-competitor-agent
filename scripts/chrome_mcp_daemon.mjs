@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {createHash,randomUUID} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
+import {compatibleDaemonStarter} from './chrome_daemon_start.mjs';
 
 const TOOLS=new Set(['list_pages','select_page','new_page','navigate_page','evaluate_script','click_at','take_snapshot','fill','press_key','take_screenshot','close_page','list_network_requests','get_network_request']);
 const VERSION='1.10.1';
@@ -27,7 +28,7 @@ async function loadOfficial(project){
  if(pkg.name!=='chrome-devtools-mcp'||pkg.version!==VERSION)throw new Error('Unsupported pinned daemon');
  const client=await import(pathToFileURL(path.join(root,'build/src/daemon/client.js')).href);
  const utils=await import(pathToFileURL(path.join(root,'build/src/daemon/utils.js')).href);
- return {startDaemon:client.startDaemon,sendCommand:client.sendCommand,stopDaemon:client.stopDaemon,isDaemonRunning:utils.isDaemonRunning};
+ return {startDaemon:compatibleDaemonStarter(project,client,utils),sendCommand:client.sendCommand,stopDaemon:client.stopDaemon,isDaemonRunning:utils.isDaemonRunning};
 }
 function defaultError(code){const error=new Error('Chrome connection could not complete the requested operation.');error.name='ChromeMcpError';error.code=code;return error;}
 async function bounded(action,timeoutMs){

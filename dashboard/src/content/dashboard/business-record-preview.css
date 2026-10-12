@@ -1,0 +1,7 @@
+.business-record-preview{max-height:320px;overflow:auto;margin:12px 0;border:1px solid var(--color-border,#34333d);border-radius:12px}
+.business-record-preview table{width:100%;border-collapse:collapse;font-size:13px}
+.business-record-preview th,.business-record-preview td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--color-border,#34333d);vertical-align:top;white-space:normal;overflow-wrap:anywhere}
+.business-record-preview thead th{color:var(--color-text-secondary,#a8a6b4);font-weight:500}
+.business-record-preview tbody th{font-weight:500;max-width:360px}
+.business-record-preview small,.business-record-preview>p{display:block;padding:10px 12px;margin:0;color:var(--color-text-secondary,#a8a6b4)}
+.business-details-text{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}

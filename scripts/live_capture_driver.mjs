@@ -38,6 +38,22 @@ export async function createCapture(tab, directory, {
    const rendered=(element,rect)=>rect.width>0&&rect.height>0&&(
     typeof element.checkVisibility==='function'?element.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}):
     getComputedStyle(element).visibility!=='hidden'&&getComputedStyle(element).display!=='none');
+   const readWantPin=card=>{
+    const titleNode=card.querySelector('.goodsName_dT8mZSNd'),labels=new Map();
+    const number='[0-9０-９]+(?:[,.，．][0-9０-９]+)*(?:\\s*[万千亿])?\\s*(?:[+＋]|以上|多)?';
+    const pattern=new RegExp(`^(?:(?:已有\\s*)?${number}\\s*人\\s*想拼|想拼\\s*${number}\\s*人)$`);
+    const candidates=[card.querySelector('.salesTip_qUlLfJr3'),...card.querySelectorAll('*')];
+    for(const node of new Set(candidates)){
+     if(!node||node===titleNode||node.contains?.(titleNode))continue;
+     let inTitle=false;for(let p=node;p&&p!==card;p=p.parentElement)if(p===titleNode){inTitle=true;break;}
+     if(inTitle)continue;
+     const raw=node.innerText?.trim();if(!raw||!raw.includes('想拼')||!pattern.test(raw))continue;
+     const rect=node.getBoundingClientRect();if(!rendered(node,rect))continue;
+     const key=raw.replace(/\s+/g,'');if(!labels.has(key))labels.set(key,raw);
+    }
+    const raw=labels.size===1?[...labels.values()][0]:null;
+    return {wantPinRaw:raw,wantPinSource:raw===null?null:'rendered_dom_card'};
+   };
    const boundaryNodes=Array.from(document.querySelectorAll('div,p,span')).filter(e=>e.children.length===0&&e.textContent.trim()==='本店暂无更多商品');
    const listTop=list?list.getBoundingClientRect().top+y:Infinity;
    const boundaries=boundaryNodes.map(e=>{const r=e.getBoundingClientRect();return {top:r.top,bottom:r.bottom,documentTop:r.top+y,rendered:rendered(e,r),visible:rendered(e,r)&&r.bottom>0&&r.top<h};});
@@ -71,7 +87,7 @@ export async function createCapture(tab, directory, {
      try {const url=goodsUrl?new URL(goodsUrl):null,ids=url?.searchParams.getAll('goods_id');
       if(url&&['http:','https:'].includes(url.protocol)&&ids.length===1&&/^[1-9]\d*$/.test(ids[0]))goodsId=ids[0];
      } catch{}
-     return {title,salesRaw:tip&&/^(已拼|已抢|总售|已售|售出)/.test(tip)?tip:null,displayTipRaw:tip,
+     return {title,salesRaw:tip&&/^(已拼|已抢|总售|已售|售出)/.test(tip)?tip:null,displayTipRaw:tip,...readWantPin(e),
       priceRaw:Array.from(e.querySelectorAll('.priceDesc_Rt9mZDhD,.priceIcon_vjoyxmSd,.price_af78GRrq,.fraction_EQGvgNnL')).map(n=>n.textContent).join('')||null,
       imageUrl:image?.getAttribute('data-src')||image?.getAttribute('src')||null,goodsUrl,goodsId,
       goodsIdEvidence:goodsId?'Visible goods link on DOM card':'No verified visible goods link or ID on DOM card',

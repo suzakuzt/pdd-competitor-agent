@@ -21,6 +21,7 @@ class NewStoreIdentityTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
 
     def register(self, name=None, url=URL):
+        self.root.mkdir(parents=True, exist_ok=True)
         return registry.register_target(self.root, name, url)
 
     def resolve(self, target):

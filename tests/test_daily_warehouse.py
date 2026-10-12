@@ -18,6 +18,27 @@ def card(number, source, sales=20, goods='123', **extra):
 
 
 class WarehouseTests(unittest.TestCase):
+    def test_dynamic_catalogue_uses_actual_latest_complete_count_per_shop_and_day(self):
+        old, fewer = run('old', 4), run('fewer', 4, 2)
+        more, partial = run('more', 5), run('partial', 5, 3, False)
+        other = run('other', 5, shop='B')
+        runs = [partial, more, fewer, old, other]
+        rows = [card(1, old), card(2, old, goods='456'), card(3, fewer),
+                card(4, more), card(5, more, goods='456'), card(6, more, goods='789'),
+                card(7, partial), card(8, partial, goods='456'),
+                card(9, partial, goods='789'), card(10, partial, goods='999'), card(11, other)]
+        before = deepcopy((runs, rows))
+        data = build_daily_warehouse(runs, rows)
+        days = {(day['shop_id'], day['date']): day for day in data['warehouse_days']}
+        self.assertEqual(days['A', '2026-10-04']['run_id'], 'fewer')
+        self.assertEqual(days['A', '2026-10-04']['card_count'], 1)
+        self.assertEqual(days['A', '2026-10-05']['run_id'], 'more')
+        self.assertEqual(days['A', '2026-10-05']['card_count'], 3)
+        self.assertEqual(days['B', '2026-10-05']['card_count'], 1)
+        self.assertEqual([row['observation_id'] for row in data['warehouse_records']], [3, 4, 5, 6, 11])
+        self.assertEqual(set(days['A', '2026-10-04']['all_run_ids']), {'old', 'fewer'})
+        self.assertEqual((runs, rows), before, 'Daily views must retain all original observations unchanged')
+
     def test_same_day_latest_complete_replaces_view_preserves_source(self):
         old,new,partial=run('old',4),run('new',4,2),run('partial',4,3,False)
         runs=[partial,old,new];rows=[card(1,old),card(2,new,25),card(3,partial,30)]

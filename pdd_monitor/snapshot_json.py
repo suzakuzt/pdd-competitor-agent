@@ -63,17 +63,65 @@ def _fast_compatible(value):
     return compatible
 
 
-def dumps_bytes(value):
-    """Encode a new dashboard value: UTF-8, indent=2, strict numbers, newline.
+def dumps_bytes(value, *, compact=False):
+    """Encode a new dashboard value: UTF-8, strict numbers, final newline.
 
     Missing optional wheels and values outside the native fast path retain the
     standard library's behavior, including arbitrary-size integers and errors.
+    Compact publication removes whitespace only; the default indented format
+    remains unchanged for existing callers and standalone exports.
     """
+    if type(compact) is not bool:
+        raise TypeError('compact must be a boolean')
     if _orjson is not None and _fast_compatible(value):
         try:
-            return _orjson.dumps(value, option=_orjson.OPT_INDENT_2 | _orjson.OPT_APPEND_NEWLINE)
+            option = _orjson.OPT_APPEND_NEWLINE
+            if not compact:
+                option |= _orjson.OPT_INDENT_2
+            return _orjson.dumps(value, option=option)
         except TypeError:
             # E.g. nesting beyond orjson's limit. Never coerce values or replace
             # numbers with null; the original strict encoder is the fallback.
             pass
-    return (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
+    options = {'separators': (',', ':')} if compact else {'indent': 2}
+    return (json.dumps(value, ensure_ascii=False, allow_nan=False, **options) + '\n').encode('utf-8')
+
+
+def loads_identity_bytes(content, keys):
+    """Read only prior presentation identity, never reuse old reviewed rows.
+
+    Native decoding is safe for the normal string/null identity fields. Other
+    historical identity types retain the exact stdlib behavior, including wide
+    integers. Values in the discarded old queries never enter the new snapshot.
+    Both paths accept a UTF-8 BOM and reject nonfinite JSON numbers; source
+    evidence and source snapshot decoders are deliberately unaffected.
+    """
+    if type(content) is not bytes:
+        raise TypeError('identity content must be bytes')
+    fields = tuple(keys)
+    if any(type(key) is not str for key in fields):
+        raise TypeError('identity field names must be strings')
+    raw = content.removeprefix(b'\xef\xbb\xbf')
+    if _orjson is not None:
+        try:
+            previous = _orjson.loads(raw)
+            if not isinstance(previous, dict):
+                raise ValueError('Existing dashboard snapshot must be a JSON object')
+            identity = {key: previous[key] for key in fields if key in previous}
+            if all(type(value) in (str, type(None)) for value in identity.values()):
+                return identity
+        except ValueError:
+            # A valid historical number outside the native range or an escaped
+            # surrogate may still be accepted by the old decoder. Never replace
+            # such values with rounded numbers or silently alter identity.
+            pass
+
+    def reject_constant(value):
+        raise ValueError('Out of range float values are not JSON compliant')
+
+    previous = json.loads(raw.decode('utf-8'), parse_constant=reject_constant)
+    # json.loads('1e400') yields inf without invoking parse_constant.
+    _fast_compatible(previous)
+    if not isinstance(previous, dict):
+        raise ValueError('Existing dashboard snapshot must be a JSON object')
+    return {key: previous[key] for key in fields if key in previous}

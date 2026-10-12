@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {shopSelectionOptions,resolveIntakeSelection,mergeShopDirectory,targetDataHref,selectionHref,selectionOptionValue} from '../src/content/dashboard/shop-intake-model.js';
+import {shopSelectionOptions,resolveIntakeSelection,mergeShopDirectory,targetDataHref,targetSavedPartial,publishedTargetJob,selectionHref,selectionOptionValue} from '../src/content/dashboard/shop-intake-model.js';
 
 const shop=(shop_id,shop_name)=>({shop_id,shop_name});
 const target=(target_id,patch={})=>({target_id,display_name:'合成待核验店',shop_id:null,status:'needs_identity',...patch});
@@ -113,4 +113,14 @@ test('explicit shop or target selection keeps URL scope exclusive and removes an
   assert.equal(result.searchParams.get(key),value);assert.equal(result.searchParams.has(absent),false);assert.equal(result.searchParams.has('f.run_id'),false);
   assert.equal(result.searchParams.get('view'),'1');assert.equal(result.searchParams.get('tab'),'dashboard');assert.equal(result.hash,'#products');
  }
+});
+
+test('a stopped new capture cannot erase a strictly published older partial target or invent snapshot observations',()=>{
+ const shopId='shop_'+'2'.repeat(24),old={id:'collect_'+'3'.repeat(32),kind:'shop',shop_id:shopId,status:'manual_review',ended_at:'2026-10-08T11:33:16Z',partial_publication:{shop_id:shopId,run_id:'run_'+'4'.repeat(24),status:'partial',cards:2000,image_saved:1886,image_missing:114,verified:true,dashboard_built:true}},latest={id:'collect_'+'5'.repeat(32),kind:'shop',shop_id:shopId,status:'manual_review',reason:'storefront_load_timeout'};
+ const row=freeze(target('new',{shop_id:shopId,status:'observed',latest_collection:latest,onboarding:{status:'manual_review',shop_id:shopId,job:old}})),data=freeze(queries([row],[]));
+ const selection=resolveIntakeSelection(data,{targetId:row.target_id},[]);assert.equal(selection.state,'awaiting_snapshot');assert.equal(selection.hasData,false);assert.equal(selection.canAnalyze,false);assert.equal(data.runs.rows.length,0);assert.equal(publishedTargetJob(row),old);
+ const saved=targetSavedPartial(row);assert.equal(saved.cards,2000);assert.equal(saved.imageSaved,1886);assert.equal(saved.observedAt,old.ended_at);assert.equal(saved.jobId,old.id);assert.equal(latest.status,'manual_review');
+ const href=new URL(targetDataHref(row,'http://localhost:8878/?pdd_target=new&f.run_id=old'), 'http://localhost:8878');assert.equal(href.searchParams.get('pdd_shop'),shopId);assert.equal(href.searchParams.has('pdd_target'),false);assert.equal(href.searchParams.has('f.run_id'),false);
+ for(const bad of [{...row,identity_conflict:true},{...row,is_deleted:true},{...row,onboarding:{job:{...old,shop_id:'shop_'+'9'.repeat(24)}}},{...row,onboarding:{job:{...old,partial_publication:{...old.partial_publication,verified:false}}}}]){assert.equal(targetDataHref(bad,'http://localhost:8878/'),null);assert.equal(targetSavedPartial(bad),null);}
+ assert.equal(targetSavedPartial({...row,latest_collection:{shop_id:shopId,status:'complete',dashboard_built:true}}),null);
 });

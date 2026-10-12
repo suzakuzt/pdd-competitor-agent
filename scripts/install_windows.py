@@ -18,8 +18,8 @@ import sys
 import tempfile
 
 
-PROJECT = "PDDCompetitorAgent"
-DEFAULT_TARGET = r"C:\Projects\PDDCompetitorAgent"
+PROJECT = "PDDCompetitorAgent/LinXiaoRun"
+DEFAULT_TARGET = r"D:\PDDCompetitorAgent\LinXiaoRun"
 IGNORED_PARTS = {"__pycache__", ".git", ".pytest_cache"}
 REQUIRED_FILES = {
     "pdd_monitor/__main__.py",

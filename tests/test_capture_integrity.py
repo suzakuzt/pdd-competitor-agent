@@ -6,6 +6,7 @@ project containing schema.sql. Production checkout needs no environment setting.
 import copy
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -22,6 +23,9 @@ PROJECT = Path(__file__).resolve().parents[1]
 SCHEMA_PROJECT = Path(os.environ.get('PDD_TEST_PROJECT', PROJECT))
 URL = 'https://mobile.yangkeduo.com/mall_page.html?mall_id=900000001'
 TIMES = ['2026-10-05T01:00:00.000Z', '2026-10-05T01:01:00.000Z']
+HORIZONTAL_POLICY = 'column_relative_horizontal_v1'
+SCROLL_POLICY = 'inspected_dom_frontier_v1'
+RECOVERY_POLICY = 'bounded_frontier_reentry_v1'
 
 
 def identity():
@@ -94,6 +98,113 @@ def snapshot(batches, *, reason=None):
             'rows': [dict(r, viewOrder=i) for i, r in enumerate(sorted(rows.values(), key=lambda c: (c['position']['top'], c['position']['left'])), 1)]}
 
 
+def horizontal_batch(index, *, lefts=(100, 322), widths=(200, 200), count=None):
+    current = batch(min(index, 2))
+    count = count if count is not None else (2 if index == 1 else 3)
+    cards = []
+    for column, left in enumerate(lefts):
+        for row in range(count):
+            top = (100, 300, 600)[row]
+            item = card(column * 10 + row, top, current['scrollTop'])
+            item.update(slot=f'{column}:{row}', domColumn=column, domRow=row)
+            item['position']['left'] = left + 5
+            item['horizontalGeometry'] = {'left': left + 5, 'right': left + widths[column] - 5,
+                'width': widths[column] - 10, 'relativeLeft': 5, 'relativeRight': widths[column] - 5}
+            cards.append(item)
+    manifest = [{key: copy.deepcopy(item[key]) for key in ('slot', 'domColumn', 'domRow', 'position', 'pendingReasons')} |
+                {'state': 'ready'} for item in cards]
+    current.update(batch=index, cards=cards, slotManifest=manifest,
+                   columnSlotCounts=[count] * len(lefts), loadedCardCount=len(cards),
+                   added=len(cards) if index == 1 else 2, seen=len(cards),
+                   horizontalLayoutPolicy=HORIZONTAL_POLICY,
+                   columnRects=[{'domColumn': column, 'left': left, 'right': left + widths[column], 'width': widths[column]}
+                                for column, left in enumerate(lefts)])
+    current['readCoverageBottom'] = max(item['position']['bottom'] for item in cards)
+    return current
+
+
+def sync_horizontal_manifest(current):
+    for entry in current['slotManifest']:
+        item = next((item for item in current['cards'] if item['slot'] == entry['slot']), None)
+        if item is not None: entry['position'] = copy.deepcopy(item['position'])
+    current['readCoverageBottom'] = max(item['position']['bottom'] for item in current['cards'])
+
+
+def quantized_horizontal_batch(index, **options):
+    current = horizontal_batch(index, **options)
+    for item in current['cards']:
+        item['position']['left'] = math.floor(item['horizontalGeometry']['left'] + 0.5)
+    sync_horizontal_manifest(current)
+    return current
+
+
+def scroll_ack(scroll, previous, *, observed=None, immediate=None, height=None):
+    return {'policy': SCROLL_POLICY, 'fromScrollTop': scroll['from'],
+            'targetScrollTop': scroll['from'] + scroll['requestedPixels'],
+            'maxAllowedScrollTop': scroll['maxAllowedScrollTop'], 'viewportHeight': previous['viewportHeight'],
+            'observedFrom': previous['scrollTop'] if observed is None else observed,
+            'immediateTop': scroll['from'] + scroll['requestedPixels'] if immediate is None else immediate,
+            'scrollHeight': previous['scrollHeight'] if height is None else height}
+
+
+def loader_batches():
+    first, second = batch(1), batch(2)
+    first['scrollHeight'] = 818
+    second.update(scrollTop=350, scrollHeight=750, endBoundaryObserved=False, boundaries=[], complete=False)
+    for item in second['cards']:
+        item['position']['viewportTop'] = item['position']['top'] - 350
+        item['position']['viewportBottom'] = item['position']['bottom'] - 350
+        item['inViewport'] = item['position']['bottom'] > 350 and item['position']['top'] < 750
+    second['slotManifest'] = [{k: copy.deepcopy(c[k]) for k in ('slot', 'domColumn', 'domRow', 'position', 'pendingReasons')} |
+                              {'state': 'ready'} for c in second['cards']]
+    second['scrollEvidence']['scrollReceipt'] = scroll_ack(second['scrollEvidence'], first, immediate=350, height=750)
+    third = copy.deepcopy(second)
+    third.update(batch=3, at='2026-10-05T01:02:00.000Z', scrollTop=418, scrollHeight=818,
+                 endBoundaryObserved=True, boundaries=[{'top': 382, 'bottom': 410, 'documentTop': 800,
+                                                        'rendered': True, 'visible': True}],
+                 complete=True, added=0, noProgressReads=1)
+    for item in third['cards']:
+        item['position']['viewportTop'] = item['position']['top'] - 418
+        item['position']['viewportBottom'] = item['position']['bottom'] - 418
+        item['inViewport'] = item['position']['bottom'] > 418 and item['position']['top'] < 818
+    third['slotManifest'] = [{k: copy.deepcopy(c[k]) for k in ('slot', 'domColumn', 'domRow', 'position', 'pendingReasons')} |
+                             {'state': 'ready'} for c in third['cards']]
+    third['scrollEvidence'] = {'kind': 'normal_scroll', 'from': 350, 'readCoverageBottom': 750,
+                              'maxAllowedScrollTop': 750, 'requestedPixels': 400, 'requestedViewportUnits': 1}
+    third['scrollEvidence']['scrollReceipt'] = scroll_ack(third['scrollEvidence'], second, observed=418, immediate=418, height=818)
+    for current in (first, second, third): current['scrollCoveragePolicy'] = SCROLL_POLICY
+    return [first, second, third]
+
+
+def reentry_batches(*, append=True, end=True):
+    first = batch(1)
+    first['scrollHeight'] = 850
+    second = copy.deepcopy(first)
+    second.update(batch=2, at=TIMES[1], scrollTop=450, added=0, noProgressReads=1)
+    for item in second['cards']:
+        item['position']['viewportTop'] -= 450
+        item['position']['viewportBottom'] -= 450
+        item['inViewport'] = False
+    second['slotManifest'] = [{k: copy.deepcopy(c[k]) for k in ('slot', 'domColumn', 'domRow', 'position', 'pendingReasons')} |
+                              {'state': 'ready'} for c in second['cards']]
+    second['scrollEvidence'] = copy.deepcopy(batch(2)['scrollEvidence'])
+    second['scrollEvidence']['scrollReceipt'] = scroll_ack(second['scrollEvidence'], first, immediate=450)
+    third = batch(2) if append else copy.deepcopy(second)
+    third.update(batch=3, at='2026-10-05T01:02:00.000Z', scrollHeight=1150 if append else 850,
+                 complete=end, endBoundaryObserved=end, boundaries=copy.deepcopy(batch(2)['boundaries']) if end else [],
+                 noProgressReads=0 if append else 2)
+    third['scrollEvidence'] = {'kind': 'stationary_read', 'from': 450, 'readCoverageBottom': 450,
+                              'maxAllowedScrollTop': 450, 'requestedPixels': 0, 'requestedViewportUnits': 0,
+                              'frontierRecoveryRequest': {'policy': RECOVERY_POLICY, 'upPixels': 40}}
+    ack = scroll_ack(third['scrollEvidence'], second, immediate=450, height=third['scrollHeight'])
+    ack['frontierRecovery'] = {'policy': RECOVERY_POLICY, 'upPixels': 40, 'upTargetScrollTop': 410,
+                              'upObservedScrollTop': 410, 'returnTargetScrollTop': 450, 'returnObservedScrollTop': 450}
+    third['scrollEvidence']['scrollReceipt'] = ack
+    for current in (first, second, third):
+        current.update(scrollCoveragePolicy=SCROLL_POLICY, frontierRecoveryPolicy=RECOVERY_POLICY)
+    return [first, second, third]
+
+
 class CaptureIntegrityTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='pdd_capture_integrity_synthetic_')
@@ -136,6 +247,243 @@ class CaptureIntegrityTests(unittest.TestCase):
         self.assertTrue(result['valid'], result)
         self.assertEqual(('complete', 2, 3, 3), (result['verified_status'], result['batch_count'], result['card_count'], len(result['source_hashes'])))
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), result['snapshot_sha256'])
+
+    def scroll_fixture(self):
+        self.batches = loader_batches()
+        self.snap = snapshot(self.batches)
+        self.snap['collectionEvidence']['scrollCoveragePolicy'] = SCROLL_POLICY
+
+    def test_inspected_frontier_replays_loader_height_minus_plus_68_without_rewriting_sources(self):
+        self.scroll_fixture()
+        self.save()
+        before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.directory.rglob('*.json')}
+        result = verify_capture(self.path)
+        self.assertTrue(result['valid'], result)
+        self.assertEqual(('complete', 3, 3), (result['verified_status'], result['batch_count'], result['card_count']))
+        self.assertEqual(before, {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.directory.rglob('*.json')})
+        self.assertGreater(self.batches[-1]['scrollTop'], self.batches[-2]['scrollHeight'] - 400 + 2)
+        self.assertLess(self.batches[-1]['scrollTop'], self.batches[-2]['readCoverageBottom'])
+
+    def test_inspected_frontier_unknown_missing_mixed_or_implicit_declaration_is_rejected(self):
+        for mutation in ('unknown', 'removed', 'first_removed', 'later_removed', 'later_other', 'first_null'):
+            with self.subTest(mutation=mutation):
+                self.scroll_fixture()
+                if mutation == 'unknown': self.snap['collectionEvidence']['scrollCoveragePolicy'] = 'arbitrary'
+                elif mutation == 'removed': self.snap['collectionEvidence'].pop('scrollCoveragePolicy')
+                elif mutation == 'first_removed': self.batches[0].pop('scrollCoveragePolicy')
+                elif mutation == 'later_removed': self.batches[1].pop('scrollCoveragePolicy')
+                elif mutation == 'later_other': self.batches[1]['scrollCoveragePolicy'] = 'arbitrary'
+                else: self.batches[0]['scrollCoveragePolicy'] = None
+                self.failure('scroll_policy_mismatch')
+
+    def test_inspected_frontier_receipt_is_exact_typed_and_bound_to_command_geometry(self):
+        for mutation in ('missing', 'extra', 'unknown', 'from', 'target', 'max', 'viewport', 'height',
+                         'manual_over', 'immediate_over', 'reverse', 'bool', 'missing_field'):
+            with self.subTest(mutation=mutation):
+                self.scroll_fixture()
+                scroll = self.batches[1]['scrollEvidence']
+                ack = scroll['scrollReceipt']
+                if mutation == 'missing': scroll.pop('scrollReceipt')
+                elif mutation == 'extra': ack['extra'] = 0
+                elif mutation == 'unknown': ack['policy'] = 'arbitrary'
+                elif mutation == 'from': ack['fromScrollTop'] += 1
+                elif mutation == 'target': ack['targetScrollTop'] += 1
+                elif mutation == 'max': ack['maxAllowedScrollTop'] = 99999
+                elif mutation == 'viewport': ack['viewportHeight'] += 1
+                elif mutation == 'height': ack['scrollHeight'] = 399
+                elif mutation == 'manual_over': ack['observedFrom'] = 453
+                elif mutation == 'immediate_over': ack['immediateTop'] = 453
+                elif mutation == 'reverse': ack['observedFrom'] = -3
+                elif mutation == 'bool': ack['observedFrom'] = False
+                else: ack.pop('immediateTop')
+                self.failure('invalid_scroll_receipt')
+
+    def test_inspected_frontier_actual_scroll_and_forged_coverage_remain_rejected(self):
+        for mutation in ('actual_over', 'forged_max', 'forged_coverage', 'reverse'):
+            with self.subTest(mutation=mutation):
+                self.scroll_fixture()
+                if mutation == 'actual_over': self.batches[1]['scrollTop'] = 453
+                elif mutation == 'forged_max': self.batches[1]['scrollEvidence']['maxAllowedScrollTop'] = 99999
+                elif mutation == 'forged_coverage': self.batches[1]['scrollEvidence']['readCoverageBottom'] = 99999
+                else: self.batches[2]['scrollTop'] = 347
+                self.failure('reverse_scroll' if mutation == 'reverse' else 'scroll_coverage_gap')
+
+    def test_legacy_without_policy_keeps_old_document_bottom_and_rejects_new_receipt(self):
+        self.scroll_fixture()
+        self.snap['collectionEvidence'].pop('scrollCoveragePolicy')
+        for current in self.batches: current.pop('scrollCoveragePolicy')
+        self.batches[1]['scrollEvidence'].update(maxAllowedScrollTop=418, requestedPixels=418,
+                                                requestedViewportUnits=418 / 400)
+        self.failure('scroll_policy_mismatch')
+        for current in self.batches[1:]: current['scrollEvidence'].pop('scrollReceipt')
+        self.batches[2]['scrollEvidence'].update(kind='stationary_read', maxAllowedScrollTop=350,
+                                                requestedPixels=0, requestedViewportUnits=0)
+        self.failure('scroll_coverage_gap')
+
+    def test_inspected_frontier_initial_read_has_no_ack_and_stationary_read_still_needs_one(self):
+        self.scroll_fixture()
+        self.batches[0]['scrollEvidence'] = {'scrollReceipt': {}}
+        self.failure('not_started_at_top')
+        self.batches = [batch(1)]
+        self.batches[0]['scrollCoveragePolicy'] = SCROLL_POLICY
+        second = copy.deepcopy(self.batches[0])
+        second.update(batch=2, at=TIMES[1], scrollTop=450, added=0, noProgressReads=1)
+        for item in second['cards']:
+            item['position']['viewportTop'] -= 450
+            item['position']['viewportBottom'] -= 450
+            item['inViewport'] = False
+        second['slotManifest'] = [{k: copy.deepcopy(c[k]) for k in ('slot', 'domColumn', 'domRow', 'position', 'pendingReasons')} |
+                                  {'state': 'ready'} for c in second['cards']]
+        second['scrollEvidence'] = copy.deepcopy(batch(2)['scrollEvidence'])
+        second['scrollEvidence']['scrollReceipt'] = scroll_ack(second['scrollEvidence'], self.batches[0], immediate=450)
+        third = copy.deepcopy(second)
+        third.update(batch=3, at='2026-10-05T01:02:00.000Z', noProgressReads=2)
+        third['scrollEvidence'].update(kind='stationary_read', **{'from': 450}, requestedPixels=0, requestedViewportUnits=0)
+        third['scrollEvidence']['scrollReceipt'] = scroll_ack(third['scrollEvidence'], second, immediate=450)
+        self.batches += [second, third]
+        self.snap = snapshot(self.batches, reason='synthetic_stationary_checkpoint')
+        self.snap['collectionEvidence']['scrollCoveragePolicy'] = SCROLL_POLICY
+        result = verify_capture(self.save())
+        self.assertTrue(result['valid'], result)
+        self.assertEqual(result['verified_status'], 'partial')
+        self.batches[2]['scrollEvidence'].pop('scrollReceipt')
+        self.failure('invalid_scroll_receipt')
+
+    def test_inspected_frontier_failed_tail_preserves_prefix_but_cannot_mix_policy_or_complete(self):
+        self.scroll_fixture()
+        tail = self.batches[-1]
+        tail.update(stop='invalid_scroll_receipt', complete=False, added=0, seen=3)
+        tail['scrollEvidence']['scrollReceipt'] = {'bad': 'receipt'}
+        self.snap = snapshot(self.batches)
+        self.snap['collectionEvidence']['scrollCoveragePolicy'] = SCROLL_POLICY
+        result = verify_capture(self.save())
+        self.assertTrue(result['valid'], result)
+        self.assertEqual(result['verified_status'], 'partial')
+        tail.pop('scrollCoveragePolicy')
+        self.failure('scroll_policy_mismatch')
+
+    def test_scroll_policy_marker_requires_integrity_even_if_version_is_removed(self):
+        self.scroll_fixture()
+        self.snap['collectionEvidence'].pop('driverVersion')
+        self.assertTrue(requires_capture_integrity(self.snap))
+        self.failure('unsupported_driver')
+
+    def recovery_fixture(self, **kwargs):
+        self.batches = reentry_batches(**kwargs)
+        self.snap = snapshot(self.batches, reason=None if kwargs.get('end', True) else 'synthetic checkpoint')
+        self.snap['collectionEvidence'].update(scrollCoveragePolicy=SCROLL_POLICY, frontierRecoveryPolicy=RECOVERY_POLICY)
+
+    def test_reentry_real_bounded_up_and_return_may_append_then_complete_only_at_visible_end(self):
+        self.recovery_fixture()
+        self.assertTrue(verify_capture(self.save())['valid'])
+        self.recovery_fixture(end=False)
+        result = verify_capture(self.save())
+        self.assertTrue(result['valid'], result)
+        self.assertEqual(('partial', 3), (result['verified_status'], result['card_count']))
+
+    def test_reentry_still_stalled_after_thirty_second_pacing_cannot_be_complete(self):
+        self.recovery_fixture(append=False, end=False)
+        fourth = copy.deepcopy(self.batches[-1])
+        fourth.update(batch=4, at='2026-10-05T01:03:00.000Z', noProgressReads=3,
+                      stop='three_frontier_reads_without_ready_progress', complete=False, added=0, seen=2)
+        fourth['scrollEvidence'].pop('frontierRecoveryRequest')
+        fourth['scrollEvidence']['scrollReceipt'].pop('frontierRecovery')
+        self.batches.append(fourth)
+        self.snap = snapshot(self.batches)
+        self.snap['collectionEvidence'].update(scrollCoveragePolicy=SCROLL_POLICY, frontierRecoveryPolicy=RECOVERY_POLICY)
+        result = verify_capture(self.save())
+        self.assertTrue(result['valid'], result)
+        self.assertEqual(('partial', 2, 3), (result['verified_status'], result['card_count'], result['verified_batch_count']))
+        self.snap['status'] = 'complete'
+        self.failure('invalid_failed_batch')
+
+    def test_reentry_missing_extra_or_unbounded_request_is_rejected_before_ack(self):
+        for mutation in ('missing', 'extra', 'other', 'bool', 'over_cap', 'null'):
+            with self.subTest(mutation=mutation):
+                self.recovery_fixture()
+                scroll = self.batches[-1]['scrollEvidence']
+                if mutation == 'missing': scroll.pop('frontierRecoveryRequest')
+                elif mutation == 'extra': scroll['frontierRecoveryRequest']['extra'] = 0
+                elif mutation == 'other': scroll['frontierRecoveryRequest']['policy'] = 'arbitrary'
+                elif mutation == 'bool': scroll['frontierRecoveryRequest']['upPixels'] = False
+                elif mutation == 'over_cap': scroll['frontierRecoveryRequest']['upPixels'] = 40.001
+                else: scroll['frontierRecoveryRequest'] = None
+                self.failure('frontier_recovery_request_mismatch')
+
+    def test_reentry_ack_missing_fabricated_move_out_of_range_or_metadata_mismatch_is_rejected(self):
+        for mutation in ('missing', 'extra', 'other', 'cap', 'no_move', 'over_move', 'wrong_up_target',
+                         'negative', 'bad_return', 'bad_return_target', 'bool', 'null'):
+            with self.subTest(mutation=mutation):
+                self.recovery_fixture()
+                ack = self.batches[-1]['scrollEvidence']['scrollReceipt']
+                recovery = ack['frontierRecovery']
+                if mutation == 'missing': ack.pop('frontierRecovery')
+                elif mutation == 'extra': recovery['extra'] = 0
+                elif mutation == 'other': recovery['policy'] = 'arbitrary'
+                elif mutation == 'cap': recovery['upPixels'] = 41
+                elif mutation == 'no_move': recovery['upObservedScrollTop'] = 450
+                elif mutation == 'over_move': recovery['upObservedScrollTop'] = 407
+                elif mutation == 'wrong_up_target': recovery['upTargetScrollTop'] = 411
+                elif mutation == 'negative': recovery['upObservedScrollTop'] = -1
+                elif mutation == 'bad_return': recovery['returnObservedScrollTop'] = 451
+                elif mutation == 'bad_return_target': recovery['returnTargetScrollTop'] = 451
+                elif mutation == 'bool': recovery['upObservedScrollTop'] = False
+                else: ack['frontierRecovery'] = None
+                self.failure('invalid_scroll_receipt')
+
+    def test_reentry_without_explicit_policy_or_before_stalled_frontier_is_rejected(self):
+        for mutation in ('removed', 'mixed', 'unknown', 'without_scroll'):
+            with self.subTest(mutation=mutation):
+                self.recovery_fixture()
+                if mutation == 'removed': self.snap['collectionEvidence'].pop('frontierRecoveryPolicy')
+                elif mutation == 'mixed': self.batches[0].pop('frontierRecoveryPolicy')
+                elif mutation == 'unknown': self.snap['collectionEvidence']['frontierRecoveryPolicy'] = 'arbitrary'
+                else: self.snap['collectionEvidence'].pop('scrollCoveragePolicy')
+                self.failure('frontier_recovery_policy_mismatch')
+        self.recovery_fixture()
+        self.batches[1]['scrollEvidence']['frontierRecoveryRequest'] = {'policy': RECOVERY_POLICY, 'upPixels': 40}
+        self.failure('frontier_recovery_policy_mismatch')
+
+    def test_reentry_cannot_repeat_at_no_progress_two_or_relabel_same_frontier_after_ready_transition(self):
+        self.recovery_fixture(append=False, end=False)
+        fourth = copy.deepcopy(self.batches[-1])
+        fourth.update(batch=4, at='2026-10-05T01:03:00.000Z', noProgressReads=2)
+        self.batches.append(fourth)
+        self.snap = snapshot(self.batches, reason='synthetic checkpoint')
+        self.snap['collectionEvidence'].update(scrollCoveragePolicy=SCROLL_POLICY, frontierRecoveryPolicy=RECOVERY_POLICY)
+        self.failure('frontier_recovery_policy_mismatch')
+        self.recovery_fixture(append=False, end=False)
+        for index in (0, 1):
+            current = self.batches[index]
+            current['cards'][1].update(ready=False, pendingReasons=['card_marked_busy'])
+            current['slotManifest'][1].update(state='pending', pendingReasons=['card_marked_busy'])
+            current.update(pending=1, seen=1, added=1 if index == 0 else 0)
+        self.batches[2].update(added=1, noProgressReads=0)
+        fourth = copy.deepcopy(self.batches[2])
+        fourth.update(batch=4, at='2026-10-05T01:03:00.000Z', added=0, noProgressReads=1)
+        fourth['scrollEvidence'].pop('frontierRecoveryRequest')
+        fourth['scrollEvidence']['scrollReceipt'].pop('frontierRecovery')
+        fifth = copy.deepcopy(fourth)
+        fifth.update(batch=5, at='2026-10-05T01:04:00.000Z', noProgressReads=2)
+        fifth['scrollEvidence'] = copy.deepcopy(self.batches[2]['scrollEvidence'])
+        self.batches += [fourth, fifth]
+        self.snap = snapshot(self.batches, reason='synthetic checkpoint')
+        self.snap['collectionEvidence'].update(scrollCoveragePolicy=SCROLL_POLICY, frontierRecoveryPolicy=RECOVERY_POLICY)
+        self.failure('frontier_recovery_policy_mismatch')
+
+    def test_interest_raw_is_bound_to_original_batches(self):
+        for b in self.batches:
+            b['cards'][0].update(wantPinRaw='12人想拼', wantPinSource='rendered_dom_card')
+        self.snap = snapshot(self.batches)
+        self.assertTrue(verify_capture(self.save())['valid'])
+        for mutation in ('removed', 'altered'):
+            with self.subTest(mutation=mutation):
+                self.snap = snapshot(self.batches)
+                if mutation == 'removed':
+                    self.snap['rows'][0].pop('wantPinRaw')
+                else:
+                    self.snap['rows'][0]['wantPinRaw'] = '99人想拼'
+                self.failure('snapshot_rows_mismatch')
 
     def test_one_pixel_rounding_jitter_is_accepted_without_rewriting_positions(self):
         for field in ('top', 'left'):
@@ -183,6 +531,189 @@ class CaptureIntegrityTests(unittest.TestCase):
             current['slotManifest'][1]['position'] = copy.deepcopy(current['cards'][1]['position'])
         self.snap = snapshot(self.batches, reason='synthetic_operator_stop')
         self.failure('layout_changed')
+
+    def horizontal_fixture(self):
+        self.batches = [horizontal_batch(1), horizontal_batch(2, lefts=(85, 302), widths=(195, 195))]
+        self.horizontal_snapshot()
+
+    def horizontal_snapshot(self):
+        self.snap = snapshot(self.batches)
+        self.snap['collectionEvidence']['horizontalLayoutPolicy'] = HORIZONTAL_POLICY
+
+    def test_horizontal_optin_replays_column_changes_and_keeps_raw_new_slot_positions(self):
+        self.horizontal_fixture()
+        self.batches[1].update(complete=False, endBoundaryObserved=False, boundaries=[])
+        third = horizontal_batch(3, lefts=(84, 302), widths=(195, 195))
+        third.update(at='2026-10-05T01:02:00.000Z', added=0, scrollEvidence=None)
+        self.batches.append(third); self.horizontal_snapshot()
+        path = self.save()
+        before = {file: file.read_bytes() for file in (self.directory / 'batches').glob('*.json')}
+        result = verify_capture(path)
+        self.assertTrue(result['valid'], result)
+        self.assertEqual(('complete', 6, 3), (result['verified_status'], result['card_count'], result['verified_batch_count']))
+        added = next(item for item in self.snap['rows'] if item['slot'] == '0:2')
+        self.assertEqual(added['position']['left'], 89)
+        self.assertEqual(added['recordKey'], 'position_600_89')
+        self.assertEqual(added['firstObservedAt'], TIMES[1])
+        for file, raw in before.items(): self.assertEqual(file.read_bytes(), raw)
+
+    def test_horizontal_touching_edges_accept_one_dom_float32_ulp_without_rewriting_raw_geometry(self):
+        width = 317.4267883300781
+        self.batches = [
+            quantized_horizontal_batch(1, lefts=(825.943115234375, 1148.5079345703125), widths=(width, width)),
+            quantized_horizontal_batch(2, lefts=(825.943115234375, 1143.369873046875), widths=(width, width)),
+        ]
+        self.horizontal_snapshot()
+        columns = self.batches[1]['columnRects']
+        overlap = columns[0]['right'] - columns[1]['left']
+        self.assertEqual(overlap, 2 ** -15)
+        path = self.save()
+        original = {source.name: source.read_bytes() for source in (self.directory / 'batches').glob('*.json')}
+        result = verify_capture(path)
+        self.assertTrue(result['valid'], result)
+        self.assertEqual((result['verified_status'], result['card_count']), ('complete', 6))
+        self.assertEqual(original, {source.name: source.read_bytes() for source in (self.directory / 'batches').glob('*.json')})
+
+    def test_horizontal_column_contact_tolerance_rejects_real_overlap_with_stable_relative_cards(self):
+        for overlap in (2 ** -13, 0.001, 0.5):
+            with self.subTest(overlap=overlap):
+                self.batches = [quantized_horizontal_batch(1),
+                                quantized_horizontal_batch(2, lefts=(100, 300 - overlap))]
+                self.horizontal_snapshot()
+                self.failure('column_relative_layout_changed')
+
+    def test_horizontal_column_contact_epsilon_does_not_accumulate_between_batches(self):
+        self.batches = []
+        for index, ulps in enumerate((0, 1, 2, 3, 4), 1):
+            current = quantized_horizontal_batch(1, lefts=(100, 300 - ulps * 2 ** -15))
+            current.update(batch=index, at=f'2026-10-05T01:0{index}:00.000Z', added=4 if index == 1 else 0)
+            self.batches.append(current)
+        self.horizontal_snapshot()
+        self.failure('column_relative_layout_changed')
+        self.batches.pop()
+        (self.directory / 'batches/batch_0005.json').unlink()
+        self.horizontal_snapshot()
+        self.snap['collectionEvidence']['stopReason'] = 'synthetic_operator_stop'
+        result = verify_capture(self.save())
+        self.assertTrue(result['valid'], result)
+        self.assertEqual(result['verified_status'], 'partial')
+
+    def test_horizontal_unknown_implicit_or_mixed_policy_and_missing_geometry_are_rejected(self):
+        cases = (
+            ('policy_unknown', 'horizontal_policy_mismatch'), ('policy_removed', 'horizontal_policy_mismatch'),
+            ('batch_policy_removed', 'horizontal_policy_mismatch'), ('columns_removed', 'invalid_horizontal_geometry'),
+            ('column_extra', 'invalid_horizontal_geometry'), ('column_right', 'invalid_horizontal_geometry'),
+            ('card_removed', 'invalid_horizontal_geometry'), ('card_relative', 'invalid_horizontal_geometry'),
+        )
+        for mutation, code in cases:
+            with self.subTest(mutation=mutation):
+                self.horizontal_fixture()
+                if mutation == 'policy_unknown': self.snap['collectionEvidence']['horizontalLayoutPolicy'] = 'arbitrary'
+                elif mutation == 'policy_removed': self.snap['collectionEvidence'].pop('horizontalLayoutPolicy')
+                elif mutation == 'batch_policy_removed': self.batches[1].pop('horizontalLayoutPolicy')
+                elif mutation == 'columns_removed': self.batches[1].pop('columnRects')
+                elif mutation == 'column_extra': self.batches[1]['columnRects'][0]['extra'] = True
+                elif mutation == 'column_right': self.batches[1]['columnRects'][0]['right'] += 1
+                elif mutation == 'card_removed': self.batches[1]['cards'][0].pop('horizontalGeometry')
+                elif mutation == 'card_relative': self.batches[1]['cards'][0]['horizontalGeometry']['relativeLeft'] += 1
+                self.failure(code)
+
+    def test_horizontal_marker_cannot_bypass_independent_gate_when_version_is_erased(self):
+        self.horizontal_fixture()
+        self.snap['rows'] = []
+        self.snap['collectionEvidence'] = {'horizontalLayoutPolicy': HORIZONTAL_POLICY}
+        self.assertTrue(requires_capture_integrity(self.snap))
+        self.failure('unsupported_driver')
+
+    def test_horizontal_pending_slot_needs_readiness_and_preserves_first_rendered_geometry(self):
+        self.horizontal_fixture(); current = self.batches[1]
+        pending = next(item for item in current['cards'] if item['slot'] == '0:2')
+        pending.update(title='', identityTitle=None, imageUrl=None, ready=False, pendingReasons=['title_not_ready'])
+        entry = next(item for item in current['slotManifest'] if item['slot'] == pending['slot'])
+        entry.update(state='pending', pendingReasons=['title_not_ready'])
+        current.update(added=1, seen=5, pending=1, complete=False)
+        self.horizontal_snapshot(); self.snap['collectionEvidence']['stopReason'] = 'synthetic_operator_stop'
+        result = verify_capture(self.save()); self.assertTrue(result['valid'], result)
+        self.assertEqual(result['verified_status'], 'partial')
+        current['complete'] = True; self.failure('false_complete'); current['complete'] = False
+        third = horizontal_batch(3, lefts=(85, 302), widths=(195, 195))
+        third.update(at='2026-10-05T01:02:00.000Z', added=1, scrollEvidence=None)
+        self.batches.append(third); self.horizontal_snapshot()
+        result = verify_capture(self.save()); self.assertTrue(result['valid'], result)
+        self.assertEqual(result['verified_status'], 'complete')
+        row = next(item for item in self.snap['rows'] if item['slot'] == '0:2')
+        self.assertEqual((row['firstRenderedAt'], row['firstObservedAt']), (TIMES[1], third['at']))
+
+    def test_horizontal_movement_requires_two_prior_ready_anchors_in_every_column(self):
+        self.batches = [horizontal_batch(1, count=1), horizontal_batch(2, lefts=(85, 302))]
+        # Use the first fixture's actual coverage for the second ordinary input.
+        self.batches[1]['scrollEvidence'].update(readCoverageBottom=250, maxAllowedScrollTop=250,
+            requestedPixels=250, requestedViewportUnits=0.625)
+        self.batches[1].update(scrollTop=250, added=4,
+            boundaries=[{'top': 350, 'bottom': 380, 'documentTop': 600, 'rendered': True, 'visible': True}])
+        for item in self.batches[1]['cards']:
+            item['position']['viewportTop'] = item['position']['top'] - 250
+            item['position']['viewportBottom'] = item['position']['bottom'] - 250
+        # New third-row cards cannot sit after a claimed terminal boundary.
+        self.batches[1].update(endBoundaryObserved=False, complete=False, boundaries=[])
+        sync_horizontal_manifest(self.batches[1]); self.horizontal_snapshot()
+        self.failure('insufficient_horizontal_anchors')
+
+    def test_horizontal_local_shift_width_or_first_vertical_geometry_cannot_change(self):
+        for mutation in ('left', 'width', 'top', 'bottom'):
+            with self.subTest(mutation=mutation):
+                self.horizontal_fixture(); item = self.batches[1]['cards'][0]
+                if mutation == 'left':
+                    item['position']['left'] += 2
+                    for key in ('left', 'right', 'relativeLeft', 'relativeRight'): item['horizontalGeometry'][key] += 2
+                elif mutation == 'width':
+                    for key in ('width', 'right', 'relativeRight'): item['horizontalGeometry'][key] += 2
+                elif mutation == 'top':
+                    item['position']['top'] += 2; item['position']['viewportTop'] += 2
+                else:
+                    item['position']['bottom'] += 2; item['position']['viewportBottom'] += 2
+                sync_horizontal_manifest(self.batches[1]); self.horizontal_snapshot()
+                self.failure('column_relative_layout_changed')
+
+    def test_horizontal_first_column_limits_do_not_reset_after_new_batches(self):
+        self.batches = []
+        for index, delta in enumerate((0, 16, 32, 33), 1):
+            current = horizontal_batch(1, lefts=(100 + delta, 322 + delta))
+            current.update(batch=index, at=f'2026-10-05T01:0{index}:00.000Z', added=4 if index == 1 else 0)
+            self.batches.append(current)
+        self.horizontal_snapshot(); self.failure('column_relative_layout_changed')
+        self.batches.pop(); (self.directory / 'batches/batch_0004.json').unlink()
+        self.horizontal_snapshot(); self.snap['collectionEvidence']['stopReason'] = 'synthetic_operator_stop'
+        result = verify_capture(self.save())
+        self.assertTrue(result['valid'], result)
+        (self.directory / 'batches/batch_0003.json').unlink()
+        self.horizontal_fixture()
+        self.batches[1] = horizontal_batch(2, lefts=(100, 400), widths=(233, 200))
+        self.horizontal_snapshot(); self.failure('column_relative_layout_changed')
+
+    def test_horizontal_column_crossing_reordered_identity_or_hidden_old_slot_still_fail(self):
+        for mutation, code in (('crossed', 'column_relative_layout_changed'),
+                               ('reorder', 'slot_content_conflict'), ('hidden', 'previous_card_missing'),
+                               ('viewport', 'viewport_changed')):
+            with self.subTest(mutation=mutation):
+                self.horizontal_fixture()
+                if mutation in ('reorder', 'hidden'): self.batches[1] = horizontal_batch(2)
+                current = self.batches[1]
+                if mutation == 'crossed':
+                    current['columnRects'][1] = {'domColumn': 1, 'left': 100, 'right': 295, 'width': 195}
+                    for item in current['cards']:
+                        if item['domColumn'] == 1:
+                            item['position']['left'] = 105
+                            item['horizontalGeometry'].update(left=105, right=290)
+                elif mutation == 'reorder':
+                    for key in ('title', 'identityTitle', 'imageUrl', 'rawImageUrl'):
+                        current['cards'][0][key], current['cards'][1][key] = (
+                            current['cards'][1][key], current['cards'][0][key])
+                elif mutation == 'hidden':
+                    item = current['cards'].pop(0)
+                    next(entry for entry in current['slotManifest'] if entry['slot'] == item['slot'])['state'] = 'excluded_hidden'
+                else: current['viewportWidth'] += 1
+                sync_horizontal_manifest(current); self.horizontal_snapshot(); self.failure(code)
 
     def test_end_sized_step_still_cannot_pass_previously_read_coverage(self):
         first = batch(1)

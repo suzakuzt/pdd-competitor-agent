@@ -5,7 +5,9 @@ materialized_files exist beside it. Consumers must understand v2 before using it
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -27,6 +29,9 @@ MATERIALIZED = ('data/monitor.sqlite3', 'data/images.sqlite3', 'schema.sql')
 REPOSITORY_RELATIVE = 'runtime/restic/.state/repository'
 FULL_DRILL_SECONDS = 24 * 60 * 60
 FULL_DRILL_INTERVAL = 7
+AUDIT_CODE_PATHS = ('scripts/backup_store.py', 'scripts/restic_backup.py',
+                    'pdd_monitor/validation.py', 'pdd_monitor/image_variants.py')
+_LIVE_AUDIT_SEAL = object()
 
 
 class ResticBackupError(ValueError):
@@ -229,9 +234,35 @@ class LocalRepository:
                 arguments.extend(['--include', '/' + name])
         return self.run(*arguments)
 
-    def verify_content(self, snapshot_id, files):
-        """Hash the exact decrypted archive bytes without writing 3,000 files."""
+    def verify_content(self, snapshot_id, files, *, materialize=None):
+        """Verify every authenticated archive byte, optionally restoring its pair.
+
+        Only the three fixed MATERIALIZED paths may be written. Their bytes come
+        from this archive stream, not the source project; sources are only hashed.
+        Partial output remains failed evidence, never a successful backup.
+        """
         validate_inventory(files)
+        destinations = {}
+        directory_identities = {}
+        if materialize is not None:
+            materialize = ordinary_path(materialize).resolve()
+            regular(materialize, directory=True)
+            for name in MATERIALIZED:
+                destination = materialize / name
+                require(destination.is_relative_to(materialize), 'Materialized path escapes output')
+                ordinary_path(destination.parent)
+                require(not os.path.lexists(destination), 'Materialized output file already exists')
+                destinations[name] = destination
+            for parent in {materialize, *(path.parent for path in destinations.values())}:
+                parent.mkdir(parents=True, exist_ok=True)
+                ordinary_path(parent)
+                identity = parent.stat()
+                directory_identities[parent] = (identity.st_dev, identity.st_ino)
+        def check_directories():
+            for path, expected in directory_identities.items():
+                ordinary_path(path)
+                current = path.stat()
+                require((current.st_dev, current.st_ino) == expected, 'Materialized directory changed')
         command, env = self.command('dump', '--archive', 'tar', snapshot_id, '/')
         actual = {}
         with tempfile.TemporaryFile() as errors:
@@ -242,22 +273,60 @@ class LocalRepository:
             try:
                 with tarfile.open(fileobj=process.stdout, mode='r|') as archive:
                     for member in archive:
+                        raw_name = member.name
+                        name = raw_name[1:] if raw_name.startswith('/') else raw_name
                         if member.isdir():
+                            if raw_name in ('', '.', '/'):
+                                continue
+                            name = name.rstrip('/')
+                            require(name and PurePosixPath(name).as_posix() == name and
+                                    not PurePosixPath(name).is_absolute() and '..' not in PurePosixPath(name).parts
+                                    and ':' not in name and '\\' not in name,
+                                    'Archive stream directory path is unsafe')
                             continue
                         require(member.isfile(), 'Archive stream contains a special file')
-                        name = member.name.lstrip('/')
+                        require(name and PurePosixPath(name).as_posix() == name and
+                                not PurePosixPath(name).is_absolute() and '..' not in PurePosixPath(name).parts
+                                and ':' not in name and '\\' not in name,
+                                'Archive stream file path is unsafe')
                         require(name in files and name not in actual, 'Archive stream path differs from manifest')
+                        require(member.size == files[name]['bytes'], 'Archive stream file size differs from manifest')
                         stream = archive.extractfile(member)
                         digest_value = hashlib.sha256()
                         size = 0
-                        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                            digest_value.update(chunk)
-                            size += len(chunk)
+                        destination = destinations.get(name)
+                        if destination is not None:
+                            check_directories()
+                        with destination.open('xb') if destination is not None else nullcontext(None) as writer:
+                            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                                digest_value.update(chunk)
+                                size += len(chunk)
+                                require(size <= files[name]['bytes'], 'Archive stream file exceeds manifest size')
+                                if writer is not None:
+                                    written = writer.write(chunk)
+                                    require(written == len(chunk), 'Materialized archive write was incomplete')
+                            require({'bytes': size, 'sha256': digest_value.hexdigest()} == files[name],
+                                    'Archive content SHA256 differs from manifest')
+                            if writer is not None:
+                                writer.flush()
+                                os.fsync(writer.fileno())
+                                opened = os.fstat(writer.fileno())
+                                regular(destination)
+                                current = destination.stat()
+                                require(current.st_nlink == 1 and
+                                        (current.st_dev, current.st_ino) == (opened.st_dev, opened.st_ino),
+                                        'Materialized archive file is not its independent original file')
                         actual[name] = {'bytes': size, 'sha256': digest_value.hexdigest()}
                 while process.stdout.read(1024 * 1024):
                     pass
                 require(process.wait(timeout=30) == 0, 'Archive content stream failed')
                 require(actual == files, 'Archive content SHA256 differs from manifest')
+                if destinations:
+                    check_directories()
+                    require({name: file_record(path) for name, path in destinations.items()} ==
+                            {name: files[name] for name in MATERIALIZED}, 'Materialized archive bytes changed')
+            except tarfile.TarError as error:
+                raise ResticBackupError('Archive content stream is truncated or invalid') from error
             finally:
                 deadline.cancel()
                 if process.poll() is None:
@@ -272,17 +341,125 @@ def inventory_digest(files):
     return hashlib.sha256(json.dumps(files, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def verify_archive(project, archive, files):
+def _audit_code_inventory(project):
+    paths = (*AUDIT_CODE_PATHS, 'runtime/restic/' + VERSION + '/restic.exe')
+    result = {}
+    for name in paths:
+        path = project / name
+        ordinary_path(path.parent)
+        result[name] = file_record(path)
+    require(result[paths[-1]]['sha256'] == EXECUTABLE_SHA256, 'Pinned audit executable checksum mismatch')
+    return result
+
+
+def _encrypted_inventory(repo):
+    """Read every authoritative repository byte; never read local credentials.
+
+    Locks are volatile coordination files. Cache and the separate password are
+    outside this repository and cannot enter this bounded authority inventory.
+    """
+    root = ordinary_path(repo.repo).resolve()
+    regular(root, directory=True)
+    allowed = {'config', 'data', 'index', 'snapshots', 'keys', 'locks'}
+    require({path.name for path in root.iterdir()} <= allowed, 'Unexpected repository authority path')
+    paths = [root / 'config']
+    for name in ('data', 'index', 'snapshots', 'keys'):
+        directory = root / name
+        regular(directory, directory=True)
+        for folder, dirs, filenames in os.walk(directory, followlinks=False):
+            folder = Path(folder)
+            ordinary_path(folder)
+            for child in dirs:
+                regular(folder / child, directory=True)
+                require(name == 'data' and folder == directory and re.fullmatch('[0-9a-f]{2}', child),
+                        'Unexpected encrypted repository directory')
+            for filename in filenames:
+                require(re.fullmatch('[0-9a-f]{64}', filename), 'Unexpected encrypted repository file')
+                paths.append(folder / filename)
+    def inspect(path):
+        regular(path)
+        before = path.stat()
+        require(before.st_nlink == 1, 'Encrypted authority file must be independent')
+        record = file_record(path)
+        after = path.stat()
+        require((before.st_dev, before.st_ino, before.st_size) == (after.st_dev, after.st_ino, after.st_size),
+                'Encrypted authority file changed while reading')
+        return path.relative_to(root).as_posix(), record
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix='pdd-repo-audit') as pool:
+        result = dict(pool.map(inspect, sorted(paths)))
+    require(any(name.startswith('keys/') for name in result) and
+            any(name.startswith('snapshots/') for name in result), 'Repository authority inventory is incomplete')
+    return result
+
+
+class LiveContentAudit:
+    """In-memory capability; must originate from this invocation's CLI stdout."""
+    __slots__ = ('_payload', '_seal')
+    def __init__(self, payload, seal):
+        require(seal is _LIVE_AUDIT_SEAL, 'Content audit needs current factory provenance')
+        self._payload, self._seal = deepcopy(payload), seal
+
+
+def bind_current_factory_audit(payload, project, backup):
+    """Bind only stdout just obtained from the fixed backup factory subprocess.
+
+    The caller must enforce that provenance. Never call this on stored manifests,
+    prepared JSON, a previous process, or user-provided data. Plain dictionaries
+    cannot authorize verify_archive's byte-audit route.
+    """
+    require(isinstance(payload, dict) and payload.get('format_version') == 1 and
+            payload.get('kind') == 'current_factory_authenticated_content_audit', 'Invalid current content audit')
+    require(payload.get('project') == str(Path(project).resolve()) and
+            payload.get('backup_path') == str(Path(backup).resolve()), 'Current audit belongs to another factory target')
+    return LiveContentAudit(payload, _LIVE_AUDIT_SEAL)
+
+
+def _verify_current_audit(project, archive, files, content_audit, backup_manifest):
+    require(type(content_audit) is LiveContentAudit and content_audit._seal is _LIVE_AUDIT_SEAL,
+            'Content audit needs current factory provenance')
+    payload = content_audit._payload
+    require(backup_manifest is not None, 'Current audit requires its exact backup manifest')
+    path = Path(backup_manifest)
+    ordinary_path(path.parent)
+    regular(path)
+    manifest = json.loads(path.read_text(encoding='utf-8'), parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+    project = Path(project).resolve()
+    require(payload.get('project') == str(project) and payload.get('backup_path') == str(path.parent.resolve()) and
+            Path(manifest.get('source_project', '')).resolve() == project and
+            payload.get('manifest_file') == file_record(path), 'Current audit manifest binding changed')
+    require(manifest.get('format_version') == 2 and manifest.get('status') == 'complete' and
+            all(manifest.get(key) is True for key in ('source_unchanged', 'backup_validation_ok', 'restore_validation_ok')) and
+            manifest.get('archive') == archive and manifest.get('files') == files,
+            'Current audit manifest evidence changed')
+    expected = {'repository_relative': REPOSITORY_RELATIVE, 'repository_id': archive.get('repository_id'),
+                'snapshot_id': archive.get('snapshot_id'), 'archive_inventory': archive.get('inventory'),
+                'content_verification': archive.get('content_verification'),
+                'source_inventory_sha256': inventory_digest(files),
+                'validator_source_sha256': manifest.get('validator_source_sha256')}
+    require(all(payload.get(name) == value for name, value in expected.items()), 'Current audit archive binding changed')
+    require(payload.get('code_inventory') == _audit_code_inventory(project), 'Current audit protected code changed')
+    require(payload['code_inventory']['pdd_monitor/validation.py']['sha256'] == manifest['validator_source_sha256'],
+            'Current audit validator binding changed')
+    repo = LocalRepository(project)
+    require(repo.repository_id() == archive.get('repository_id'), 'Current audit repository authentication changed')
+    require(payload.get('encrypted_files') == _encrypted_inventory(repo), 'Current encrypted archive bytes changed')
+    return archive['inventory']
+
+
+def verify_archive(project, archive, files, *, content_audit=None, backup_manifest=None):
+    validate_inventory(files)
     require(isinstance(archive, dict) and archive.get('engine') == 'restic' and archive.get('version') == VERSION
             and archive.get('repository_relative') == REPOSITORY_RELATIVE and archive.get('forced_content_read') is True,
             'Unsupported v2 archive evidence')
+    require(archive.get('content_verification') == {'all_files_sha256_match': True, 'file_count': len(files),
+                                                  'inventory_sha256': inventory_digest(files)},
+            'Archive content fingerprint evidence changed')
+    if content_audit is not None:
+        return _verify_current_audit(project, archive, files, content_audit, backup_manifest)
     repo = LocalRepository(project)
     require(repo.repository_id() == archive.get('repository_id'), 'Archive repository identity changed')
     evidence = repo.verify_paths(archive.get('snapshot_id'), files)
     require(evidence == archive.get('inventory'), 'Archive snapshot inventory evidence changed')
-    require(archive.get('content_verification') == {'all_files_sha256_match': True, 'file_count': len(files),
-                                                  'inventory_sha256': inventory_digest(files)},
-            'Archive content fingerprint evidence changed')
     require(repo.verify_content(archive['snapshot_id'], files) == archive['content_verification'],
             'Current archive bytes differ from their content verification')
     repo.run('check')
@@ -311,9 +488,13 @@ def load_drill(state, repository_id):
         return {}
 
 
-def create_incremental_backup(project, output, *, retain_restore=None, full_restore=False, helpers):
+def create_incremental_backup(project, output, *, retain_restore=None, full_restore=False, helpers,
+                              content_audit_out=None):
     started = time.perf_counter()
     timings = {}
+    audited = content_audit_out is not None
+    require(not audited or type(content_audit_out) is dict and not content_audit_out,
+            'Current content audit output must be a new empty dictionary')
     project, output = ordinary_path(project).resolve(), ordinary_path(output).resolve()
     helpers._regular(project, directory=True)
     require(not (project.is_relative_to(output) or output.is_relative_to(project / 'data') or
@@ -329,6 +510,10 @@ def create_incremental_backup(project, output, *, retain_restore=None, full_rest
     original = helpers._inventory(project)
     validate_inventory(original)
     validate_store, validator_sha = helpers._load_validator(project)
+    audit_code = _audit_code_inventory(project) if audited else None
+    if audited:
+        require(audit_code['pdd_monitor/validation.py']['sha256'] == validator_sha,
+                'Validator changed before current content audit')
     materialized = {name: original[name] for name in MATERIALIZED}
     output.mkdir(parents=True, exist_ok=True)
     helpers._write_json(output / 'INCOMPLETE.json', {'status': 'incomplete', 'source_project': str(project)})
@@ -348,31 +533,69 @@ def create_incremental_backup(project, output, *, retain_restore=None, full_rest
             summary = repo.archive()
             snapshot_id = summary['snapshot_id']
             archive_inventory = repo.verify_paths(snapshot_id, original)
-            content_verification = repo.verify_content(snapshot_id, original)
+            if audited:
+                operation = time.perf_counter()
+                audit_encrypted = _encrypted_inventory(repo)
+                require(_audit_code_inventory(project) == audit_code, 'Protected code changed before archive stream')
+                timings['archive_cipher_audit_before_seconds'] = round(time.perf_counter() - operation, 3)
+            operation = time.perf_counter()
+            content_verification = repo.verify_content(snapshot_id, original, materialize=output)
+            timings['archive_content_stream_and_materialization_seconds'] = round(time.perf_counter() - operation, 3)
             repo.run('check')
+            if audited:
+                operation = time.perf_counter()
+                require(_encrypted_inventory(repo) == audit_encrypted, 'Encrypted archive changed during content audit')
+                require(_audit_code_inventory(project) == audit_code, 'Protected code changed during archive stream')
+                timings['archive_cipher_audit_after_seconds'] = round(time.perf_counter() - operation, 3)
             timings['archive_seconds'] = round(time.perf_counter() - stage, 3)
             stage = time.perf_counter()
-            repo.restore(snapshot_id, output, paired_only=True)
+            operation = time.perf_counter()
             require({name: file_record(output / name) for name in MATERIALIZED} == materialized,
                     'Materialized paired backup hash mismatch')
+            timings['paired_backup_initial_hash_seconds'] = round(time.perf_counter() - operation, 3)
+            operation = time.perf_counter()
             backup_validation = validate_store(output / 'data')
             helpers._write_json(output / 'backup_validation.json', backup_validation)
             require(backup_validation.get('ok'), 'Materialized paired backup validation failed')
+            timings['paired_backup_validation_seconds'] = round(time.perf_counter() - operation, 3)
+            operation = time.perf_counter()
+            require({name: file_record(output / name) for name in MATERIALIZED} == materialized,
+                    'Materialized paired backup changed during validation')
+            timings['paired_backup_post_validation_hash_seconds'] = round(time.perf_counter() - operation, 3)
             timings['paired_backup_restore_and_validation_seconds'] = round(time.perf_counter() - stage, 3)
             stage = time.perf_counter()
             with helpers._restore_directory(retain_restore) as restored:
                 identity = helpers._directory_identity(restored)
-                repo.restore(snapshot_id, restored, paired_only=True)
+                # The archive has already been restored and fully validated.
+                # Restore that exact materialized pair into independent files,
+                # as in the v1 restore drill, rather than decrypting it again.
+                # Copy retains exclusive creation, fsync and worker draining.
+                for name in MATERIALIZED:
+                    ordinary_path((output / name).parent)
+                    regular(output / name)
+                timings['paired_rehearsal_copy'] = helpers._copy_inventory(output, restored, materialized)
+                operation = time.perf_counter()
                 restored_inventory = {name: file_record(restored / name) for name in MATERIALIZED}
                 require(restored_inventory == materialized, 'Paired restore hash mismatch')
+                require({name: file_record(output / name) for name in MATERIALIZED} == materialized,
+                        'Materialized paired backup changed during restore')
+                timings['paired_rehearsal_initial_hash_seconds'] = round(time.perf_counter() - operation, 3)
+                operation = time.perf_counter()
                 restore_validation = validate_store(restored / 'data')
                 require(restore_validation.get('ok'), 'Paired restored-copy validation failed')
+                timings['paired_rehearsal_validation_seconds'] = round(time.perf_counter() - operation, 3)
+                operation = time.perf_counter()
                 require({name: file_record(restored / name) for name in MATERIALIZED} == materialized,
                         'Restored files changed during validation')
+                require({name: file_record(output / name) for name in MATERIALIZED} == materialized,
+                        'Materialized paired backup changed during restored-copy validation')
                 require(helpers._directory_identity(restored) == identity, 'Restored directory changed')
                 for name in MATERIALIZED:
+                    ordinary_path((restored / name).parent)
+                    regular(restored / name)
                     require((restored / name).stat().st_nlink == 1 and
                             not os.path.samefile(restored / name, output / name), 'Independent restored copies required')
+                timings['paired_rehearsal_final_hash_and_identity_seconds'] = round(time.perf_counter() - operation, 3)
             timings['paired_rehearsal_restore_and_validation_seconds'] = round(time.perf_counter() - stage, 3)
             full_evidence = None
             if full_due:
@@ -389,6 +612,7 @@ def create_incremental_backup(project, output, *, retain_restore=None, full_rest
                 timings['full_restore_drill_seconds'] = round(time.perf_counter() - stage, 3)
             helpers._write_json(output / 'restore_validation.json', {
                 'scope': 'paired_databases_and_schema', 'restored_files_match_backup': True,
+                'restore_source': 'sha256_validated_materialized_pair',
                 'temporary_restore_directory_removed': retain_restore is None,
                 'retained_restore_directory': str(retain_restore) if retain_restore else None,
                 'validation': restore_validation, 'full_archive_restore': full_evidence})
@@ -403,6 +627,8 @@ def create_incremental_backup(project, output, *, retain_restore=None, full_rest
             'materialized_files': materialized, 'validator_source_sha256': validator_sha,
             'backup_validation_ok': True, 'restore_validation_ok': True,
             'restore_scope': 'paired_databases_and_schema',
+            'paired_backup_restore_source': 'sha256_verified_archive_stream',
+            'paired_rehearsal_restore_source': 'sha256_validated_materialized_pair',
             'archive': {'engine': 'restic', 'version': VERSION, 'repository_relative': REPOSITORY_RELATIVE,
                         'repository_id': repository_id, 'snapshot_id': snapshot_id, 'forced_content_read': True,
                         'inventory': archive_inventory, 'content_verification': content_verification},
@@ -432,10 +658,27 @@ def create_incremental_backup(project, output, *, retain_restore=None, full_rest
         manifest['last_full_restore'] = {key: next_drill[key] for key in
                                          ('repository_id', 'snapshot_id', 'verified_at_epoch', 'completed_since_full', 'receipt_sha256')}
         try:
+            if audited:
+                require(_encrypted_inventory(repo) == audit_encrypted, 'Encrypted archive changed before manifest commit')
+                require(_audit_code_inventory(project) == audit_code, 'Protected code changed before manifest commit')
             helpers._write_json(output / '.backup-commit.tmp', manifest)
             (output / 'INCOMPLETE.json').unlink()
             (output / '.backup-commit.tmp').rename(output / 'manifest.json')
+            if audited:
+                require(_encrypted_inventory(repo) == audit_encrypted, 'Encrypted archive changed at manifest commit')
+                require(_audit_code_inventory(project) == audit_code, 'Protected code changed at manifest commit')
+                audit = {'format_version': 1, 'kind': 'current_factory_authenticated_content_audit',
+                         'project': str(project), 'backup_path': str(output),
+                         'repository_relative': REPOSITORY_RELATIVE, 'repository_id': repository_id,
+                         'snapshot_id': snapshot_id, 'archive_inventory': archive_inventory,
+                         'content_verification': content_verification,
+                         'source_inventory_sha256': inventory_digest(original),
+                         'validator_source_sha256': validator_sha, 'code_inventory': audit_code,
+                         'encrypted_files': audit_encrypted, 'manifest_file': file_record(output / 'manifest.json')}
+                content_audit_out.update(deepcopy(audit))
         except BaseException:
+            if audited and (output / 'manifest.json').exists():
+                (output / 'manifest.json').rename(output / 'rejected_content_audit_manifest.json')
             if not (output / 'manifest.json').exists() and not (output / 'INCOMPLETE.json').exists():
                 helpers._write_json(output / 'INCOMPLETE.json', {'status': 'incomplete', 'source_project': str(project)})
             raise

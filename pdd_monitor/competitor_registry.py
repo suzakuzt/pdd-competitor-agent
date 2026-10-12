@@ -73,6 +73,14 @@ def _target(name, source_url):
 
 
 def register_target(project, name=None, source_url=None):
+    """Do not mutate a publication baseline; callers may durably defer busy work."""
+    from .protected_state_lock import protected_state_lock as maintenance_lock
+    _target(name, source_url)  # Validate before creating the gate file.
+    with maintenance_lock(project, blocking=False):
+        return _register_target_locked(project, name, source_url)
+
+
+def _register_target_locked(project, name=None, source_url=None):
     row = _target(name, source_url)
     path = Path(project) / 'state/competitors/targets' / (row['target_id'] + '.json')
     if row['shop_id']:
@@ -254,6 +262,10 @@ def build_targets(project, runs, attempts=None):
     digests.update(setting_digests)
     for row in rows:
         row.update(target_tracking_fields(row, runs, settings.get(row.get('shop_id')), attempts))
+    from .shop_management import apply_shop_management, load_shop_management
+    rows = apply_shop_management(project, rows)
+    _, management_digests = load_shop_management(project)
+    digests.update(management_digests)
     return rows, digests
 
 
@@ -265,6 +277,8 @@ def set_target_tracking(project, runs, target_id, status, expected_revision):
     target = next((row for row in rows if row['target_id'] == target_id), None)
     if target is None:
         raise ValueError('目标不存在；请先登记并核对店铺')
+    if target.get('is_deleted'):
+        raise ValueError('店铺已删除，请先在店铺管理中恢复')
     if not target['can_configure_tracking']:
         raise ValueError('店铺身份尚未核实，不能开启或暂停跟踪')
     saved = save_tracking(project, target['shop_id'], status, expected_revision)
@@ -282,7 +296,7 @@ def list_followed_targets(project, runs, attempts=None):
     rows, fingerprints = build_targets(project, runs, attempts)
     shops = {}
     for row in rows:
-        if row['tracking_status'] == 'enabled' and row['can_configure_tracking']:
+        if not row.get('is_deleted') and row['tracking_status'] == 'enabled' and row['can_configure_tracking']:
             shops.setdefault(row['shop_id'], row)
     return {'status': 'plan_only', 'targets': list(shops.values()),
             'target_count': len(shops), 'tracking_connection_status': 'connection_pending',

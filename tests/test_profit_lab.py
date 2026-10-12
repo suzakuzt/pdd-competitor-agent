@@ -12,6 +12,7 @@ import uuid
 
 from pdd_monitor.profit_lab import (PLAN_FIELDS, PLAN_COST_FIELDS, ACTUAL_COST_FIELDS,
     RevisionConflict, IntegrityError, calculate_plan, evaluate_trial, load_trials, save_trial, build_trial_queries)
+from pdd_monitor.project_maintenance import MaintenanceBusy
 
 
 def plan():
@@ -234,9 +235,12 @@ class ProfitLabTests(unittest.TestCase):
                 return save_trial(self.project, payload, 1)['status']
             except RevisionConflict:
                 return 'conflict'
+            except MaintenanceBusy:
+                return 'busy'
         with ThreadPoolExecutor(max_workers=2) as executor:
             results = list(executor.map(write, ['A', 'B']))
-        self.assertEqual(sorted(results), ['conflict', 'saved'])
+        self.assertEqual(results.count('saved'), 1)
+        self.assertEqual(sum(value in ('conflict', 'busy') for value in results), 1)
         latest, files = load_trials(self.project)
         self.assertEqual(latest[0]['revision'], 2)
         self.assertEqual(len(files), 2)

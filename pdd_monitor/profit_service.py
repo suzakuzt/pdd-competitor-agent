@@ -1,5 +1,7 @@
 """Loopback-only user-owned trial records, separate from public competitor evidence."""
 from datetime import datetime, timezone
+from copy import deepcopy
+import json
 from pathlib import Path
 import threading
 
@@ -51,6 +53,36 @@ class ProfitService:
         self.evaluator = evaluator
         self.lock = threading.Lock()
         self.job = {'status': 'idle', 'message': '试品记录保存在本机项目；不自动下单、投放或修改平台商品。'}
+        self._stop = threading.Event()
+        self.pending = None
+        self._restore_pending()
+
+    def _pending_path(self):
+        from .shop_management import _local_path
+        return _local_path(self.project, 'state/local_collection/profit_request.json')
+
+    def _save_pending(self):
+        from .collection_service import atomic
+        if self.pending is not None:
+            atomic(self._pending_path(), {'payload': self.pending, 'job': self.job})
+
+    def _restore_pending(self):
+        path = self._pending_path()
+        if not path.exists():
+            return
+        if not 0 < path.stat().st_size <= 131072:
+            raise ValueError('Invalid bounded pending trial request')
+        value = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(value, dict) or set(value) != {'payload', 'job'} or not isinstance(value['job'], dict):
+            raise ValueError('Invalid saved trial request')
+        payload = value['payload']
+        if not isinstance(payload, dict) or set(payload) != {'trial', 'expected_revision'} or type(payload['expected_revision']) is not int or payload['expected_revision'] < 0:
+            raise ValueError('Invalid saved trial scope/revision')
+        self.pending, self.job = payload, value['job']
+        if self.job.get('status') == 'running':
+            # The saver revalidates CAS / exact content, so a post-save crash
+            # cannot overwrite a newer version or create a second trial queue.
+            threading.Thread(target=self._publish, daemon=True, name='profit-trial-resume').start()
 
     def status(self):
         with self.lock:
@@ -74,21 +106,57 @@ class ProfitService:
         with self.lock:
             if self.job['status'] == 'running':
                 return 409, dict(self.job)
-            receipt = self.saver(self.project, payload['trial'], revision)
-            if not isinstance(receipt, dict) or receipt.get('status') not in ('saved', 'unchanged', 'duplicate'):
-                raise ValueError('未取得有效的保存收据')
-            self.job = {'status': 'running', 'started_at': _now(), 'receipt': receipt,
-                        'message': '试品版本已保存，正在同步面板与来源…'}
+            self.pending = deepcopy(payload)
+            self.job = {'status': 'running', 'stage': 'waiting_maintenance', 'started_at': _now(),
+                        'message': '试品保存请求已排队，等待前店保存与验收结束；尚未修改试品版本。'}
+            self._save_pending()
             result = dict(self.job)
             try:
                 threading.Thread(target=self._publish, daemon=True, name='profit-trial-publish').start()
             except RuntimeError:
                 self.job = {**self.job, 'status': 'failed', 'finished_at': _now(),
-                            'message': '试品记录已保存，但面板更新任务未能启动。原版本和新版本均保留。'}
+                            'message': '试品保存请求已保留，但后台任务未能启动；请核对本次任务。'}
+                self._save_pending()
                 return 503, dict(self.job)
             return 202, result
 
+    def close(self):
+        self._stop.set()
+
     def _publish(self):
+        from .project_maintenance import MaintenanceBusy
+        from .protected_state_lock import protected_state_lock
+        while not self._stop.is_set():
+            try:
+                with protected_state_lock(self.project):
+                    payload = deepcopy(self.pending)
+                    self.validator(self.project, payload['trial'])
+                    self.evaluator(payload['trial'])
+                    receipt = self.saver(self.project, payload['trial'], payload['expected_revision'])
+                    if not isinstance(receipt, dict) or receipt.get('status') not in ('saved', 'unchanged', 'duplicate'):
+                        raise ValueError('未取得有效的保存收据')
+                    with self.lock:
+                        self.job.update(receipt=receipt, stage='publish_dashboard', message='试品版本已保存，正在同步面板与来源…')
+                        self._save_pending()
+                    self._publish_locked()
+                    with self.lock:
+                        self._save_pending()
+                return
+            except MaintenanceBusy as error:
+                with self.lock:
+                    message = (str(error) if hasattr(error, 'reason') else '前店正在保存与验收，原试品保存请求已排队。')
+                    if self.job.get('message') != message or self.job.get('stage') != 'waiting_maintenance':
+                        self.job.update(status='running', stage='waiting_maintenance', message=message)
+                        self._save_pending()
+                self._stop.wait(.5)
+            except Exception:
+                with self.lock:
+                    self.job = {**self.job, 'status': 'failed', 'finished_at': _now(),
+                                'message': '试品保存状态未确认，原请求与历史保留；请检查本次任务。'}
+                    self._save_pending()
+                return
+
+    def _publish_locked(self):
         try:
             result = self.publisher(self.project)
             if not isinstance(result, dict) or result.get('status') != 'built':

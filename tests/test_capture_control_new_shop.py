@@ -124,9 +124,17 @@ class NewShopCaptureControlTests(unittest.TestCase):
         self.assertEqual(result['source_url'], URL); self.assertEqual(result['shop_name'], NAME)
 
     def test_same_hash_different_typed_registered_identities_are_rejected(self):
-        self.register()
+        original = self.register()
         opaque_url = URL.replace('mall_id=', 'mall_sn=')
-        target = self.register(opaque_url, 'SYNTHETIC DIFFERENT TYPED ID')
+        with self.assertRaisesRegex(ValueError, 'conflicting typed storefront identities'):
+            self.register(opaque_url, 'SYNTHETIC DIFFERENT TYPED ID')
+        self.assertEqual(len(list((self.project / 'state/competitors/targets').glob('*.json'))), 1)
+        # Simulate an old registry written before the registration guard, so
+        # plan/begin's independent legacy collision rejection stays exercised.
+        from pdd_monitor.competitor_registry import _target
+        target = {**_target('SYNTHETIC DIFFERENT TYPED ID', opaque_url), 'registered_at': original['registered_at']}
+        path = self.project / 'state/competitors/targets' / (target['target_id'] + '.json')
+        path.write_text(json.dumps(target), encoding='utf-8')
         self.assertEqual(target['shop_id'], SHOP)
         before = self.hashes()
         with self.assertRaisesRegex(ValueError, 'conflicting mall_id/mall_sn'):

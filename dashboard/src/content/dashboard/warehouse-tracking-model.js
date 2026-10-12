@@ -23,10 +23,27 @@ export function dailyDiscoverySummary(rows){
 }
 export function trackingRows(rows,{lane='all',search='',comparison='yesterday',sort=null,productCategory='all'}={}){
  if(productCategory!=='all'&&!Object.hasOwn(PRODUCT_CATEGORIES,productCategory))return [];
- const scoped=rows.filter(row=>(lane!=='daily_new'||isDailyDiscovery(row))&&(productCategory==='all'||productCategories(row.title).includes(productCategory)));
- const filtered=focusRows(scoped,lane==='daily_new'?'all':lane,search,comparison,sort);
+ const scoped=rows.filter(row=>(lane!=='daily_new'||isDailyDiscovery(row))&&(lane!=='want_pin'||['yipin_zero','unknown'].includes(row.category))&&(productCategory==='all'||productCategories(row.title).includes(productCategory)));
+ const filtered=focusRows(scoped,['daily_new','want_pin'].includes(lane)?'all':lane,search,comparison,sort);
+ if(sort?.field==='want_pin'||!sort&&['want_pin','yipin_zero','unknown'].includes(lane))return sortWantPinRows(filtered,sort?.direction||'desc');
  if(!sort&&['all','daily_new'].includes(lane))filtered.sort((a,b)=>(a.view_order??Number.MAX_SAFE_INTEGER)-(b.view_order??Number.MAX_SAFE_INTEGER));
  return filtered;
+}
+export function wantPinValue(row){
+ return row?.want_pin_unit==='人'&&row?.want_pin_precision==='exact_display'&&Number.isSafeInteger(row?.want_pin_value)&&row.want_pin_value>=0&&typeof row?.want_pin_raw==='string'&&row.want_pin_raw.trim()?row.want_pin_value:null;
+}
+export function wantPinDisplay(row){
+ const value=wantPinValue(row);
+ return value!==null?`${value} 人`:typeof row?.want_pin_raw==='string'&&row.want_pin_raw.trim()?row.want_pin_raw:'未显示';
+}
+export function sortWantPinRows(rows,direction='desc'){
+ return [...rows].sort((a,b)=>{const av=wantPinValue(a),bv=wantPinValue(b);return av===null?(bv===null?0:1):bv===null?-1:(direction==='asc'?1:-1)*(av-bv);});
+}
+export function trackingSortLabel(sort,lane='all'){
+ if(sort?.field==='want_pin'||!sort&&['want_pin','yipin_zero','unknown'].includes(lane))return `想拼人数${sort?.direction==='asc'?'升序':'降序'}`;
+ if(!sort&&['all','daily_new'].includes(lane))return '店内上新顺序';
+ const label={delta:'增加',growth_rate:'涨幅'}[sort?.field];
+ return label?`${label}${sort.direction==='asc'?'升序':'降序'}`:`${['rapid','rising'].includes(lane)?'增量':'销量'}降序`;
 }
 export function trackingPage(rows,page=0){
  const maxPage=Math.max(1,Math.ceil(rows.length/TRACKING_PAGE_SIZE));

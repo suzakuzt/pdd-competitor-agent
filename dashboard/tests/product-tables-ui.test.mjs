@@ -1,4 +1,7 @@
 import * as verifiedImages from '../src/content/dashboard/verified-image.js';
+import * as shopIntake from '../src/content/dashboard/shop-intake-model.js';
+import * as businessPresentation from '../src/content/dashboard/business-presentation.js';
+import * as pddModel from '../src/content/dashboard/pdd-model.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,12 +20,12 @@ const css = fs.readFileSync(path.join(content, 'product-tables.css'), 'utf8');
 const query = rows => ({rows, source: {title: 'Synthetic test', tables: ['synthetic']}, methods: []});
 const queries = {product_table_shops: query([{shop_id: 'A', shop_name: '店A', baseline_state: 'configured', baseline_coverage_status: 'complete_reference_available', baseline_run_ids: ['a1'], reference_run_id: 'a1', latest_run_id: 'a1', hot_count: 1}, {shop_id: 'B', shop_name: '店B', baseline_state: 'no_baseline'}]), product_table_items: query([{id: 'i1', shop_id: 'A', lane: 'hot', observation_id: 'o1', source_observation_ids: ['o1'], title: '合成商品标题', normalized_title: '合成商品标题', image_url: 'https://example.invalid/remote.jpg', run_id: 'a1', sales_label: '已拼', sales_unit: '件', sales_precision: 'exact_display', sales_value: 21, first_seen_at: '2026-10-04T00:00:00Z', last_seen_at: '2026-10-05T00:00:00Z'}]), observations: query([{observation_id: 'o1', run_id: 'a1', title: '合成原卡', sales_raw: '已拼21件'}]), new_arrival_items: query([]), runs: query([{run_id: 'a1', shop_id: 'A'}]), image_assets: query([])};
 const flattenText = node => typeof node === 'string' || typeof node === 'number' ? String(node) : Array.isArray(node) ? node.map(flattenText).join('') : flattenText(node?.props?.children || '');
-function harness() {
+function harness(data=queries) {
   const instances = new Map(); let active = null;
   const react = {Fragment: 'Fragment', useMemo: fn => fn(), useEffect: () => {}, useState(initial) { const index = active.cursor++; if (!(index in active.states)) active.states[index] = typeof initial === 'function' ? initial() : initial; const state = active; return [state.states[index], update => state.states[index] = typeof update === 'function' ? update(state.states[index]) : update]; }};
-  const shared = new Proxy({useDataApp: () => ({queries, visible: () => true, filters: {run_id: 'b-foreign'}})}, {get: (object, key) => object[key] ?? key});
+  const shared = new Proxy({useDataApp: () => ({queries:data, visible: () => true, filters: {run_id: 'b-foreign'}})}, {get: (object, key) => object[key] ?? key});
   const jsx = (type, props) => ({type, props});
-  const context = {exports: {}, module: {exports: {}}, require: id => id.endsWith('verified-image.js') ? verifiedImages : id === 'react' ? {__esModule: true, default: react, ...react} : id === 'react/jsx-runtime' ? {jsx, jsxs: jsx, Fragment: 'Fragment'} : id === '../../data-app-public.jsx' ? shared : id.endsWith('.css') ? {} : model, console, Map, Set, Date, Math, JSON, Number, String, Boolean, Object, Array, URL, Intl};
+  const context = {exports: {}, module: {exports: {}}, require: id => id.endsWith('business-presentation.js') ? businessPresentation : id.endsWith('pdd-model.js') ? pddModel : id.endsWith('shop-intake-model.js') ? shopIntake : id.endsWith('verified-image.js') ? verifiedImages : id === 'react' ? {__esModule: true, default: react, ...react} : id === 'react/jsx-runtime' ? {jsx, jsxs: jsx, Fragment: 'Fragment'} : id === '../../data-app-public.jsx' ? shared : id.endsWith('.css') ? {} : model, console, Map, Set, Date, Math, JSON, Number, String, Boolean, Object, Array, URL, Intl};
   context.module.exports = context.exports; vm.runInNewContext(compiler.transform(source, {commonjs: true}), context, {filename: 'ProductTables.jsx'});
   function expand(node, id, nodes) {
     if (Array.isArray(node)) return node.forEach((child, i) => expand(child, `${id}:${i}`, nodes));
@@ -72,4 +75,20 @@ test('details expose full title, original card and date evidence', () => {
 test('layout keeps sales before date columns and mobile hides dates only within authored tables', () => {
   const nodes = harness().render(), table = nodes.find(node => node.type === 'table' && node.props.className === 'pt-product-table'); const headers = table.props.children[0].props.children.props.children;
   assert.match(flattenText(headers[1]), /最高单卡销量/); assert.match(css, /max-width:800px/); assert.match(css, /\.product-tables \.pt-product-table \.pt-date-col\{display:none\}/); assert.doesNotMatch(css, /(?:^|\})\s*(?:body|:root|html)\b/);
+});
+
+test('deleted shop is removed from the cross-shop overview while reviewed source rows are retained',()=>{
+ const a='shop_'+'a'.repeat(24),b='shop_'+'b'.repeat(24),rows=queries.product_table_shops.rows.map((row,i)=>({...row,shop_id:i?b:a}));
+ const data={...queries,product_table_shops:query(rows)};
+ const nodes=harness(data).render({shopId:a,managementTargets:[{shop_id:b,is_deleted:true}]});
+ const overview=nodes.find(node=>node.type==='DataComponent'&&node.props.id==='pt-shops');
+ assert.deepEqual(overview.props.sourceRows.map(row=>row.shop_id),[a]);
+ assert.equal(data.product_table_shops.rows.length,2);
+ assert.equal(nodes.filter(node=>node.type==='button'&&flattenText(node)==='查看本店').length,0);
+});
+
+test('only partial catalog has an explicit partial title and original-card tags, unchanged source evidence and no fabricated complete reference',()=>{
+ const rows=Array.from({length:20},(_,i)=>({observation_id:'p'+i,run_id:'partial',shop_id:'A',title:'合成已读商品 '+i,normalized_title:'合成已读商品 '+i,view_order:i+1,sales_value:i===0?null:i===1?0:i,sales_raw:i===0?'未显示':'已拼'+(i===1?0:i)+'件',sales_precision:i===0?'missing':'exact_display',sales_label:'已拼',sales_unit:'件'})),data={product_table_shops:query([{shop_id:'A',shop_name:'店A',baseline_state:'no_baseline',reference_run_id:null,latest_run_id:'partial',latest_card_count:20,latest_is_complete:false}]),product_table_items:query([]),runs:query([{run_id:'partial',shop_id:'A',status:'partial',end_boundary_observed:false}]),observations:query(rows),image_assets:query([]),new_arrival_items:query([])};
+ const h=harness(data);let nodes=h.render(),catalog=nodes.find(n=>n.props?.id==='pt-catalog');assert.equal(catalog.props.title,'已采集商品（部分）');assert.equal(catalog.props.sourceRows.length,20);assert.match(flattenText(catalog),/本轮已读 20 张商品已入库/);assert.match(flattenText(catalog),/不代表全店商品总数/);assert.match(flattenText(nodes),/部分轮/);assert.equal(catalog.props.sourceRows[0],rows[0]);assert.equal(nodes.find(n=>n.props?.id==='pt-hot').props.sourceRows.length,0);for(const wrapper of nodes.filter(n=>n.type==='DataComponent'))guard.reviewedNarrativeQueries(wrapper.props,data);
+ nodes.find(n=>n.type==='input'&&n.props.type==='checkbox').props.onChange({target:{checked:true}});nodes=h.render();assert.match(flattenText(nodes),/原卡 p\d+ · 部分轮/);assert.doesNotMatch(flattenText(nodes),/完整参考轮内商品/);
 });

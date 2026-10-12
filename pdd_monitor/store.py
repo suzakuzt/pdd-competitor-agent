@@ -356,6 +356,33 @@ def _load_archive(path: str | Path | None, rows: list[dict], *, snapshot_sha: st
                 raise EvidenceValidationError("Manifest items must be a bounded list")
             if "availableCardImageCount" in manifest and manifest["availableCardImageCount"] != len(items):
                 raise EvidenceValidationError("Manifest card count does not match its items")
+            from .image_manifest import verify_cache_provenance
+            try:
+                verify_cache_provenance(manifest, set(members), archive.read, snapshot_sha=snapshot_sha)
+            except ValueError as exc:
+                raise EvidenceValidationError(str(exc)) from exc
+            if manifest.get('cacheProvenance') is not None:
+                decisions = manifest.get('cardDecisions')
+                if (type(manifest.get('snapshotCardCount')) is not int
+                        or manifest['snapshotCardCount'] != len(rows)
+                        or not isinstance(decisions, list) or len(decisions) != len(rows)):
+                    raise EvidenceValidationError('Projected manifest does not preserve every snapshot card')
+                decision_views = set()
+                for decision in decisions:
+                    view = decision.get('viewOrder') if isinstance(decision, dict) else None
+                    if (type(view) is not int or view not in by_view or view in decision_views
+                            or decision.get('originalImageUrl') != by_view[view]['image_url']
+                            or decision.get('title') != by_view[view]['raw'].get('title')):
+                        raise EvidenceValidationError('Projected manifest card decision identity mismatch')
+                    decision_views.add(view)
+                available = {item.get('viewOrder'): item for item in items if isinstance(item, dict)}
+                for decision in decisions:
+                    item = available.get(decision['viewOrder'])
+                    if item is not None and (decision.get('sha256') != item.get('sha256')
+                                             or decision.get('archivePath') != item.get('archivePath')):
+                        raise EvidenceValidationError('Projected card decision does not bind its image')
+                    if item is None and (decision.get('sha256') is not None or decision.get('archivePath') is not None):
+                        raise EvidenceValidationError('Projected card decision claims an unavailable image')
             seen = set()
             for item in items:
                 if not isinstance(item, dict):
@@ -381,7 +408,13 @@ def _load_archive(path: str | Path | None, rows: list[dict], *, snapshot_sha: st
                 digest = hashlib.sha256(data).hexdigest()
                 if digest != claimed.lower():
                     raise EvidenceValidationError(f"Manifest SHA256 mismatch at viewOrder {view}")
-                loaded.append({"view_order": view, "data": data, "sha256": digest, "mime": _image_mime(data),
+                mime = _image_mime(data)
+                if (('mime' in item and item['mime'] != mime)
+                        or ('byteCount' in item and (type(item['byteCount']) is not int or item['byteCount'] != len(data)))):
+                    raise EvidenceValidationError(f'Manifest image MIME or byte count mismatch at viewOrder {view}')
+                if item.get('cacheProvenanceRef') is not None and ('mime' not in item or 'byteCount' not in item or 'title' not in item):
+                    raise EvidenceValidationError('Projected cache item lacks complete card/image fields')
+                loaded.append({"view_order": view, "data": data, "sha256": digest, "mime": mime,
                                "source_url": row["image_url"], "archive_path": member, "manifest_json": _json(item)})
             return loaded, manifest_text
     except (zipfile.BadZipFile, UnicodeError, json.JSONDecodeError, KeyError, RuntimeError) as exc:

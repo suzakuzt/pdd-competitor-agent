@@ -1,5 +1,7 @@
 """Portable release tests: every DB, state and simulated job is temporary."""
 import base64
+from copy import deepcopy
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
@@ -113,7 +115,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual('preflight_passed', release.apply(self.workspace, self.job['job_id'])['status'])
         with patch.object(release, 'verify_backup', wraps=release.verify_backup) as verified:
             result = release.apply(self.workspace, self.job['job_id'], execute=True)
-        self.assertEqual(2, verified.call_count, 'Verify at entry and immediately before import, without redundant scans')
+        self.assertEqual(1, verified.call_count, 'Fully verify after copying inputs, immediately before import')
         self.assertEqual('finished', result['status'])
         self.assertEqual(2, result['new_run']['cards'])
         self.assertEqual('complete', result['journal']['journal_status'])
@@ -233,13 +235,13 @@ class ReleaseTests(unittest.TestCase):
             nonlocal calls
             result = original(backup)
             calls += 1
-            if calls == 2:
+            if calls == 1:
                 published.write_bytes(published.read_bytes() + b' ')
             return result
         with patch.object(release, 'verify_backup', side_effect=change_published):
             with self.assertRaisesRegex(release.ReleaseError, 'Published source changed'):
                 release.apply(self.workspace, self.job['job_id'], execute=True)
-        self.assertEqual(2, calls)
+        self.assertEqual(1, calls)
         self.assertEqual(before, release.db_hashes(self.project))
         self.assertFalse((self.workspace / 'committed.json').exists())
         self.assertFalse((self.workspace / 'finished.json').exists())
@@ -251,6 +253,377 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual('partial', result['snapshot_status'])
         self.assertEqual('partial', result['journal']['journal_status'])
         self.assertEqual('synthetic_interrupted', result['journal']['reason'])
+
+    def test_rehearsal_replay_retains_validation_with_exact_database_byte_proof(self):
+        actions, original = [], release.worker
+        def record(project, action, payload):
+            actions.append(action)
+            return original(project, action, payload)
+        with patch.object(release, 'worker', side_effect=record):
+            self.prepare()
+        self.assertEqual(1, actions.count('import_validate'))
+        self.assertEqual(1, actions.count('import_only'))
+        self.assertEqual(0, actions.count('validate_run'))
+        rehearsal = release.read(self.workspace / release.read(self.workspace / 'prepared.json')['attempt'] / 'rehearsal.json')
+        self.assertTrue(rehearsal['duplicate_db_bytes_unchanged'])
+
+    def test_current_import_audit_avoids_second_full_validation_and_is_not_persisted(self):
+        self.prepare()
+        actions, original = [], release.worker
+        def record(project, action, payload):
+            if Path(project) == self.project:
+                actions.append(action)
+            return original(project, action, payload)
+        with patch.object(release, 'worker', side_effect=record):
+            result = release.apply(self.workspace, self.job['job_id'], execute=True)
+        self.assertEqual(1, actions.count('import_validate'))
+        self.assertEqual(0, actions.count('validate_run'))
+        self.assertNotIn('same_process_validation', result)
+        committed = release.read(self.workspace / 'committed.json')
+        self.assertNotIn('same_process_validation', committed['validation'])
+        self.assertTrue(all(value >= 0 for value in result['timings'].values()))
+
+    def test_same_process_audit_rejects_wrong_bindings_failed_checks_and_changed_history(self):
+        prepared = self.prepare()
+        result = release.worker(self.project, 'import_validate',
+            {'snapshot': str(self.snapshot), 'shop_id': self.job['shop_id'], 'audit': True})
+        attempt = self.workspace / prepared['attempt']
+        self.assertEqual(2, release.verify_committed(self.project, attempt, prepared, same_validation=result)['new_run']['cards'])
+        for field in ('project', 'run_id', 'shop_id', 'snapshot_sha256', 'protected_code',
+                      'protected_public_state', 'release_validator_sha256', 'database'):
+            changed = deepcopy(result)
+            changed['same_process_validation']['binding'][field] = 'SYNTHETIC WRONG BINDING'
+            with self.subTest(binding=field), self.assertRaises(release.ReleaseError):
+                release.verify_committed(self.project, attempt, prepared, same_validation=changed)
+        for field in ('run_validation', 'global_validation'):
+            changed = deepcopy(result)
+            changed[field]['ok'] = False
+            with self.subTest(check=field), self.assertRaises(release.ReleaseError):
+                release.verify_committed(self.project, attempt, prepared, same_validation=changed)
+        changed = deepcopy(result)
+        old_row = next(iter(changed['same_process_validation']['row_baseline']['shops']['rows']))
+        changed['same_process_validation']['row_baseline']['shops']['rows'][old_row] = 'SYNTHETIC ALTERED OLD ROW'
+        with self.assertRaisesRegex(release.ReleaseError, 'Old rows changed'):
+            release.verify_committed(self.project, attempt, prepared, same_validation=changed)
+        changed = deepcopy(result)
+        changed['same_process_validation']['row_baseline']['observations']['count'] += 1
+        with self.assertRaisesRegex(release.ReleaseError, 'unexpected records'):
+            release.verify_committed(self.project, attempt, prepared, same_validation=changed)
+        changed = deepcopy(result)
+        changed['same_process_validation']['row_baseline'].pop('images.assets')
+        with self.assertRaisesRegex(release.ReleaseError, 'Incomplete'):
+            release.verify_committed(self.project, attempt, prepared, same_validation=changed)
+
+    def test_database_changed_after_worker_audit_cannot_finish(self):
+        self.prepare()
+        original = release.worker
+        def mutate_after_audit(project, action, payload):
+            result = original(project, action, payload)
+            if Path(project) == self.project and action == 'import_validate' and payload.get('audit'):
+                project_call(self.project, 'import sqlite3;c=sqlite3.connect(project/"data/monitor.sqlite3");c.execute("UPDATE shops SET shop_name=? WHERE shop_id<>?",("SYNTHETIC CHANGED",payload));c.commit();c.close();print("true")', self.job['shop_id'])
+            return result
+        with patch.object(release, 'worker', side_effect=mutate_after_audit):
+            with self.assertRaisesRegex(release.ReleaseError, 'changed after same-process validation'):
+                release.apply(self.workspace, self.job['job_id'], execute=True)
+        self.assertFalse((self.workspace / 'finished.json').exists())
+
+    def test_dry_run_retains_full_backup_and_original_source_content_checks(self):
+        self.prepare()
+        before = release.db_hashes(self.project)
+        path = self.old_sources / 'old901.json'
+        path.write_bytes(path.read_bytes() + b' ')
+        with patch.object(release, 'verify_backup', wraps=release.verify_backup) as verified:
+            with self.assertRaisesRegex(release.ReleaseError, 'original source/schema'):
+                release.apply(self.workspace, self.job['job_id'])
+        self.assertEqual(1, verified.call_count)
+        self.assertFalse((self.workspace / 'commit_intent.json').exists())
+        self.assertEqual(before, release.db_hashes(self.project))
+
+    def synthetic_v2_backup(self, original_run, args, **kwargs):
+        """Convert the temporary v1 fixture to a paired-only fake archive.
+
+        No real restic repository or credential is used. The fake verifier below
+        independently hashes every retained backup file as archived content.
+        """
+        result = original_run(args, **kwargs)
+        if str(self.project / 'scripts/backup_store.py') in args and result.returncode == 0:
+            backup = Path(args[args.index('--output') + 1])
+            recovery = Path(args[args.index('--retain-restore') + 1])
+            manifest = release.read(backup / 'manifest.json')
+            materialized = {name: manifest['files'][name] for name in (*release.DATABASES, 'schema.sql')}
+            manifest.update(format_version=2, materialized_files=materialized,
+                            restore_scope='paired_databases_and_schema', archive={'synthetic': True})
+            manifest['retained_restore']['files'] = materialized
+            write(backup / 'manifest.json', manifest)
+            destination = self.root / 'synthetic_archived_sources'
+            self.assertTrue((recovery / 'sources').resolve().is_relative_to(self.root.resolve()))
+            self.assertTrue(destination.resolve().is_relative_to(self.root.resolve()))
+            (recovery / 'sources').rename(destination)
+            self.synthetic_archive_directory = backup
+        return result
+
+    def verify_synthetic_archive(self, project, archive, files):
+        self.assertEqual({'synthetic': True}, archive)
+        for name, expected in files.items():
+            release.require(release.fingerprint(self.synthetic_archive_directory / name) == expected,
+                            'SYNTHETIC archived content changed')
+
+    @contextmanager
+    def current_factory_audit(self, events, *, corrupt_stdout=None):
+        """Synthetic fixed subprocess provenance and exact-byte audit contract.
+
+        restic's authenticated stream/cipher validation has its own tests. This
+        fixture checks release capability lifetime without using real secrets.
+        """
+        original_run = release.subprocess.run
+        cipher = self.root / 'SYNTHETIC_ENCRYPTED.pack'
+        cipher.write_bytes(b'SYNTHETIC ENCRYPTED AUTHORITY BYTES')
+        def factory(args, **kwargs):
+            if str(self.project / 'scripts/backup_store.py') not in args:
+                return original_run(args, **kwargs)
+            self.assertIn('--return-content-audit', args)
+            regular_args = [arg for arg in args if arg not in ('--incremental', '--return-content-audit')]
+            result = self.synthetic_v2_backup(original_run, regular_args, **kwargs)
+            manifest_file = self.synthetic_archive_directory / 'manifest.json'
+            manifest = release.read(manifest_file)
+            payload = {'format_version': 1, 'kind': 'current_factory_authenticated_content_audit',
+                       'project': str(self.project.resolve()), 'backup_path': str(self.synthetic_archive_directory.resolve()),
+                       'manifest_file': release.fingerprint(manifest_file), 'encrypted_files': {'synthetic_pack': release.fingerprint(cipher)},
+                       'source_inventory': manifest['files'], 'code_inventory': release.code_inventory(self.project)}
+            self.synthetic_factory_payload = deepcopy(payload)
+            if corrupt_stdout is not None:
+                corrupt_stdout(payload)
+            summary = json.loads(result.stdout)
+            summary['content_audit'] = payload
+            events.append('factory_verified_stream')
+            return subprocess.CompletedProcess(args, result.returncode, json.dumps(summary), result.stderr)
+        def verify(project, archive, files, *, content_audit=None, backup_manifest=None):
+            if content_audit is None:
+                events.append('standalone_full_stream')
+                return self.verify_synthetic_archive(project, archive, files)
+            self.assertIs(type(content_audit), release._archive_module().LiveContentAudit)
+            payload = content_audit._payload
+            release.require(payload['manifest_file'] == release.fingerprint(backup_manifest), 'SYNTHETIC manifest binding changed')
+            release.require(payload['encrypted_files'] == {'synthetic_pack': release.fingerprint(cipher)},
+                            'SYNTHETIC encrypted archive bytes changed')
+            release.require(payload['source_inventory'] == files and payload['code_inventory'] == release.code_inventory(project),
+                            'SYNTHETIC source inventory or code binding changed')
+            events.append('current_byte_audit')
+            return self.verify_synthetic_archive(project, archive, files)
+        with patch.object(release.subprocess, 'run', side_effect=factory), \
+                patch('scripts.restic_backup.verify_archive', side_effect=verify):
+            yield cipher
+
+    def test_current_factory_content_proof_is_in_memory_and_consumed_once(self):
+        events = []
+        with self.current_factory_audit(events):
+            prepared = self.prepare(incremental_backup=True)
+            self.assertNotIn('content_audit', prepared)
+            self.assertNotIn('content_audit', release.read(self.workspace / 'prepared.json'))
+            self.assertIn(str(self.workspace), release._LIVE_BACKUP_AUDITS)
+            self.assertEqual('finished', release.apply(self.workspace, self.job['job_id'], execute=True)['status'])
+            self.assertNotIn(str(self.workspace), release._LIVE_BACKUP_AUDITS)
+            self.assertEqual(['factory_verified_stream', 'current_byte_audit', 'current_byte_audit'], events)
+            self.assertEqual('already_finished', release.apply(self.workspace, self.job['job_id'], execute=True)['status'])
+            self.assertEqual('standalone_full_stream', events[-1])
+
+    def test_persisted_factory_payload_cannot_recreate_process_capability(self):
+        events = []
+        with self.current_factory_audit(events):
+            self.prepare(incremental_backup=True)
+            release._LIVE_BACKUP_AUDITS.pop(str(self.workspace))  # a process restart loses this capability
+            prepared = release.read(self.workspace / 'prepared.json')
+            prepared['content_audit'] = self.synthetic_factory_payload
+            write(self.workspace / 'prepared.json', prepared)
+            self.assertEqual('finished', release.apply(self.workspace, self.job['job_id'], execute=True)['status'])
+            self.assertEqual(['factory_verified_stream', 'current_byte_audit', 'standalone_full_stream'], events)
+
+    def test_invalid_current_factory_stdout_binding_never_becomes_ready(self):
+        before = release.db_hashes(self.project)
+        with self.current_factory_audit([], corrupt_stdout=lambda payload: payload.update(project='SYNTHETIC OTHER PROJECT')):
+            with self.assertRaisesRegex(ValueError, 'another factory target'):
+                self.prepare(incremental_backup=True)
+        self.assertNotIn(str(self.workspace), release._LIVE_BACKUP_AUDITS)
+        self.assertFalse((self.workspace / 'prepared.json').exists())
+        self.assertEqual(before, release.db_hashes(self.project))
+
+    def test_changed_current_cipher_bytes_cannot_import_even_with_same_size_and_timestamp(self):
+        events, before = [], release.db_hashes(self.project)
+        with self.current_factory_audit(events) as cipher:
+            self.prepare(incremental_backup=True)
+            stamp = cipher.stat()
+            raw = cipher.read_bytes()
+            cipher.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+            os.utime(cipher, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            with self.assertRaisesRegex(ValueError, 'encrypted archive bytes changed'):
+                release.apply(self.workspace, self.job['job_id'], execute=True)
+        self.assertNotIn(str(self.workspace), release._LIVE_BACKUP_AUDITS)
+        self.assertFalse((self.workspace / 'finished.json').exists())
+        self.assertEqual(before, release.db_hashes(self.project))
+
+    def test_content_capability_does_not_replace_actual_old_source_check(self):
+        events, before = [], release.db_hashes(self.project)
+        with self.current_factory_audit(events):
+            self.prepare(incremental_backup=True)
+            source = self.old_sources / 'old901.json'
+            source.write_bytes(source.read_bytes() + b' ')
+            with self.assertRaisesRegex(release.ReleaseError, 'original source/schema'):
+                release.apply(self.workspace, self.job['job_id'], execute=True)
+        self.assertEqual(['factory_verified_stream', 'current_byte_audit', 'current_byte_audit'], events)
+        self.assertFalse((self.workspace / 'finished.json').exists())
+        self.assertEqual(before, release.db_hashes(self.project))
+
+    def test_explicit_full_check_discards_the_current_factory_capability(self):
+        events = []
+        with self.current_factory_audit(events):
+            self.prepare(incremental_backup=True)
+            self.assertEqual('preflight_passed', release.check(self.workspace)['status'])
+            self.assertNotIn(str(self.workspace), release._LIVE_BACKUP_AUDITS)
+            self.assertEqual('finished', release.apply(self.workspace, self.job['job_id'], execute=True)['status'])
+        self.assertEqual(['factory_verified_stream', 'current_byte_audit', 'standalone_full_stream', 'standalone_full_stream'], events)
+
+    def test_prepared_receipt_changed_after_factory_cannot_consume_live_capability(self):
+        events, before = [], release.db_hashes(self.project)
+        with self.current_factory_audit(events):
+            self.prepare(incremental_backup=True)
+            path = self.workspace / 'prepared.json'
+            changed = release.read(path)
+            changed['SYNTHETIC_receipt_change'] = True
+            write(path, changed)
+            with self.assertRaisesRegex(release.ReleaseError, 'changed after current backup factory validation'):
+                release.apply(self.workspace, self.job['job_id'], execute=True)
+        self.assertNotIn(str(self.workspace), release._LIVE_BACKUP_AUDITS)
+        self.assertFalse((self.workspace / 'commit_intent.json').exists())
+        self.assertEqual(before, release.db_hashes(self.project))
+
+    def test_release_controller_changed_during_preparation_cannot_become_ready(self):
+        original_worker, original_fingerprint = release.worker, release.fingerprint
+        changed, before = False, release.db_hashes(self.project)
+        def worker(project, action, payload):
+            nonlocal changed
+            result = original_worker(project, action, payload)
+            if action == 'import_only':
+                changed = True
+            return result
+        def fingerprint(path):
+            value = original_fingerprint(path)
+            if changed and Path(path).resolve() == SCRIPT.resolve():
+                return {**value, 'sha256': '0' * 64}
+            return value
+        with patch.object(release, 'worker', side_effect=worker), \
+                patch.object(release, 'fingerprint', side_effect=fingerprint):
+            with self.assertRaisesRegex(release.ReleaseError, 'controller changed during preparation'):
+                self.prepare()
+        self.assertFalse((self.workspace / 'prepared.json').exists())
+        self.assertEqual(before, release.db_hashes(self.project))
+
+    def test_release_controller_changed_after_preparation_cannot_import(self):
+        self.prepare()
+        original, before = release.fingerprint, release.db_hashes(self.project)
+        def changed(path):
+            value = original(path)
+            return {**value, 'sha256': '0' * 64} if Path(path).resolve() == SCRIPT.resolve() else value
+        with patch.object(release, 'fingerprint', side_effect=changed):
+            with self.assertRaisesRegex(release.ReleaseError, 'controller changed after preparation'):
+                release.apply(self.workspace, self.job['job_id'], execute=True)
+        self.assertFalse((self.workspace / 'commit_intent.json').exists())
+        self.assertEqual(before, release.db_hashes(self.project))
+
+    def test_live_archive_lease_also_rejects_changed_release_controller(self):
+        events, before = [], release.db_hashes(self.project)
+        original = release.fingerprint
+        def changed(path):
+            value = original(path)
+            return {**value, 'sha256': '0' * 64} if Path(path).resolve() == SCRIPT.resolve() else value
+        with self.current_factory_audit(events):
+            self.prepare(incremental_backup=True)
+            with patch.object(release, 'fingerprint', side_effect=changed):
+                with self.assertRaisesRegex(release.ReleaseError, 'changed after current backup factory validation'):
+                    release.apply(self.workspace, self.job['job_id'], execute=True)
+        self.assertNotIn(str(self.workspace), release._LIVE_BACKUP_AUDITS)
+        self.assertFalse((self.workspace / 'commit_intent.json').exists())
+        self.assertEqual(before, release.db_hashes(self.project))
+
+    def test_legacy_prepared_receipt_remains_recoverable_only_through_full_verification(self):
+        events, actions = [], []
+        original = release.worker
+        def record(project, action, payload):
+            if Path(project) == self.project:
+                actions.append((action, payload.get('audit')))
+            return original(project, action, payload)
+        with self.current_factory_audit(events):
+            self.prepare(incremental_backup=True)
+            release._LIVE_BACKUP_AUDITS.pop(str(self.workspace))
+            prepared = release.read(self.workspace / 'prepared.json')
+            prepared.pop('release_controller')
+            write(self.workspace / 'prepared.json', prepared)
+            with patch.object(release, 'worker', side_effect=record):
+                self.assertEqual('finished', release.apply(self.workspace, self.job['job_id'], execute=True)['status'])
+        self.assertIn(('import_validate', False), actions)
+        self.assertIn(('validate_run', None), actions)
+        self.assertEqual(['factory_verified_stream', 'current_byte_audit', 'standalone_full_stream'], events)
+
+    def test_v2_prepare_checks_archive_once_after_rehearsal_before_ready(self):
+        original_run, original_worker = release.subprocess.run, release.worker
+        events = []
+        def archive(*args):
+            events.append('full_archive_check')
+            return self.verify_synthetic_archive(*args)
+        def worker(project, action, payload):
+            result = original_worker(project, action, payload)
+            events.append(action)
+            return result
+        with patch.object(release.subprocess, 'run', side_effect=lambda *a, **k: self.synthetic_v2_backup(original_run, *a, **k)), \
+                patch('scripts.restic_backup.verify_archive', side_effect=archive) as verified, \
+                patch.object(release, 'worker', side_effect=worker):
+            result = self.prepare()
+        self.assertEqual('prepared', result['status'])
+        self.assertEqual(1, verified.call_count)
+        self.assertGreater(events.index('full_archive_check'), events.index('import_only'))
+
+    def test_v2_archive_changed_during_rehearsal_cannot_create_ready_receipt(self):
+        original_run, original_worker = release.subprocess.run, release.worker
+        before = release.db_hashes(self.project)
+        def worker(project, action, payload):
+            result = original_worker(project, action, payload)
+            if action == 'import_only':
+                target = self.synthetic_archive_directory / 'sources/old901.json'
+                target.write_bytes(target.read_bytes() + b' ')
+            return result
+        with patch.object(release.subprocess, 'run', side_effect=lambda *a, **k: self.synthetic_v2_backup(original_run, *a, **k)), \
+                patch('scripts.restic_backup.verify_archive', side_effect=self.verify_synthetic_archive), \
+                patch.object(release, 'worker', side_effect=worker):
+            with self.assertRaisesRegex(release.ReleaseError, 'archived content changed'):
+                self.prepare()
+        self.assertFalse((self.workspace / 'prepared.json').exists())
+        self.assertEqual(before, release.db_hashes(self.project))
+
+    def test_v2_manifest_changed_during_rehearsal_cannot_create_ready_receipt(self):
+        original_run, original_worker = release.subprocess.run, release.worker
+        before = release.db_hashes(self.project)
+        def worker(project, action, payload):
+            result = original_worker(project, action, payload)
+            if action == 'import_only':
+                path = self.synthetic_archive_directory / 'manifest.json'
+                manifest = release.read(path)
+                manifest['notes'] = ['SYNTHETIC DIFFERENT REVIEWED MANIFEST']
+                write(path, manifest)
+            return result
+        with patch.object(release.subprocess, 'run', side_effect=lambda *a, **k: self.synthetic_v2_backup(original_run, *a, **k)), \
+                patch('scripts.restic_backup.verify_archive', side_effect=self.verify_synthetic_archive), \
+                patch.object(release, 'worker', side_effect=worker):
+            with self.assertRaisesRegex(release.ReleaseError, 'manifest changed during rehearsal'):
+                self.prepare()
+        self.assertFalse((self.workspace / 'prepared.json').exists())
+        self.assertEqual(before, release.db_hashes(self.project))
+
+    def test_v1_backup_content_cannot_be_skipped_by_deferred_archive_option(self):
+        prepared = self.prepare()
+        backup = self.workspace / prepared['attempt'] / 'paired_backup'
+        target = backup / 'sources/old901.json'
+        target.write_bytes(target.read_bytes() + b' ')
+        with self.assertRaisesRegex(release.ReleaseError, 'Backup file changed'):
+            release.verify_backup(backup, verify_archive_content=False)
 
     def test_failure_after_commit_resumes_finish_without_second_import(self):
         self.prepare()
@@ -265,7 +638,19 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue((self.workspace / 'committed.json').exists())
         databases = release.db_hashes(self.project)
         self.assertEqual('finish_existing_import', release.apply(self.workspace, self.job['job_id'])['next_action'])
-        self.assertEqual('finished', release.apply(self.workspace, self.job['job_id'], execute=True)['status'])
+        # A persisted passed receipt (or an injected audit field) is never reused
+        # as the in-memory validation proof after interruption.
+        committed = release.read(self.workspace / 'committed.json')
+        committed['validation']['same_process_validation'] = {'format_version': 1, 'binding': 'SYNTHETIC PERSISTED CACHE'}
+        write(self.workspace / 'committed.json', committed)
+        actions = []
+        def record_recovery(project, action, payload):
+            actions.append(action)
+            return original(project, action, payload)
+        with patch.object(release, 'worker', side_effect=record_recovery):
+            self.assertEqual('finished', release.apply(self.workspace, self.job['job_id'], execute=True)['status'])
+        self.assertGreaterEqual(actions.count('validate_run'), 1)
+        self.assertEqual(0, actions.count('import_validate'))
         self.assertEqual(databases, release.db_hashes(self.project))
 
     def test_backup_failure_retained_and_prepare_retry_uses_new_attempt(self):

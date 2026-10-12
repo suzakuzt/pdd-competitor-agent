@@ -1,0 +1,266 @@
+/* Application content only. Product chrome is themed through theme.css. */
+.pdd-studio {
+ --data-app-layout-intent: user-requested;
+ --data-app-content-width: 1600px;
+ --studio-primary: var(--accent);
+ display: grid;
+ grid-template-columns: 216px minmax(0, 1fr);
+ align-items: start;
+ gap: 32px;
+ min-width: 0;
+ color: var(--text);
+ font-family: var(--font-sans);
+ padding-block: 24px 48px;
+}
+.studio-content { min-width: 0; }
+.studio-sidebar {
+ position: sticky;
+ top: calc(var(--dashboard-topbar-base-height, 52px) + var(--dashboard-tabs-visible-height, 0px) + 20px);
+ display: flex;
+ flex-direction: column;
+ min-width: 0;
+ max-height: calc(100dvh - var(--dashboard-topbar-base-height, 52px) - var(--dashboard-tabs-visible-height, 0px) - 40px);
+ overflow: auto;
+ padding: 4px 20px 10px 0;
+ border-right: 1px solid var(--border);
+ scrollbar-width: thin;
+ scrollbar-color: var(--border-strong) transparent;
+}
+.studio-brand { display: flex; align-items: center; gap: 11px; padding: 2px 5px 24px; }
+.studio-brand-mark {
+ display: grid; place-items: center; flex: 0 0 38px; height: 38px;
+ border-radius: 12px; color: var(--accent);
+ background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+ border: 1px solid color-mix(in srgb, var(--accent) 25%, var(--border));
+}
+.studio-brand-mark svg { width: 23px; height: 23px; }
+.studio-brand strong { display: block; font-size: 19px; font-weight: 650; letter-spacing: -.6px; white-space: nowrap; }
+.studio-brand small { display: block; margin-top: 5px; font-size: 11px; color: var(--secondary); }
+.studio-icon { flex-shrink: 0; }
+.pdd-studio .studio-create, .pdd-studio .studio-add-shop {
+ display: flex; justify-content: center; align-items: center; gap: 7px;
+ min-height: 42px; padding: 10px 14px; border-radius: 11px;
+ border: 1px solid transparent;
+ background: var(--accent); color: var(--background);
+ font: inherit; font-size: 13px; font-weight: 650; cursor: pointer;
+ transition: filter 160ms ease, transform 160ms ease;
+}
+.studio-create > span { font-size: 21px; font-weight: 400; line-height: 1; }
+.pdd-studio .studio-create:hover, .pdd-studio .studio-add-shop:hover { filter: brightness(1.1); }
+.studio-navigation { display: flex; flex-direction: column; gap: 4px; padding-top: 16px; }
+.studio-nav-label { display: block; padding: 16px 11px 8px; font-size: 10px; letter-spacing: 1.4px; color: var(--secondary); }
+.studio-navigation > button {
+ position: relative; display: flex; align-items: center; gap: 12px;
+ width: 100%; min-height: 43px; padding: 11px 12px;
+ border: 1px solid transparent; border-radius: 10px;
+ background: transparent; color: var(--secondary);
+ text-align: left; font: inherit; font-size: 13px; cursor: pointer;
+ transition: background 160ms ease, color 160ms ease, border-color 160ms ease;
+}
+.studio-navigation > button:hover { background: var(--interaction-hover); color: var(--text); }
+.studio-navigation > button[aria-selected="true"] {
+ background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+ border-color: color-mix(in srgb, var(--accent) 19%, var(--border));
+ color: var(--accent); font-weight: 600;
+}
+.studio-navigation > button small { margin-left: auto; font-size: 9px; font-weight: 400; color: inherit; opacity: .8; }
+.studio-sidebar-footer { margin-top: 32px; padding-top: 15px; border-top: 1px solid var(--border); }
+.studio-sidebar-footer > button { display: flex; width: 100%; gap: 12px; align-items: center; padding: 10px 12px; border: 0; border-radius: 10px; background: transparent; color: var(--secondary); font: inherit; font-size: 13px; cursor: pointer; }
+.studio-sidebar-footer > button:hover { color: var(--text); background: var(--interaction-hover); }
+.studio-sidebar-footer > button > span:last-child { margin-left: auto; }
+.studio-local-badge { display: flex; align-items: center; gap: 8px; padding: 22px 12px 4px; font-size: 11px; color: var(--secondary); }
+.studio-local-badge i { width: 5px; height: 5px; border-radius: 50%; background: var(--secondary); }
+.studio-local-badge small { margin-left: auto; font-size: 9px; letter-spacing: 1px; }
+.studio-skip { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.studio-skip:focus { position: relative; width: auto; height: auto; clip-path: none; padding: 10px; margin-bottom: 10px; background: var(--surface-raised); color: var(--accent); }
+.pdd-studio :is(button, input, select, textarea, summary, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.studio-content:focus-visible { outline: 2px solid var(--accent); outline-offset: 5px; }
+.pdd-studio .studio-page-heading {
+ display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+ gap: 20px; margin: 0 0 22px; padding: 27px 28px;
+ border: 1px solid var(--border); border-radius: 18px;
+ background: radial-gradient(ellipse at 98% 0%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 65%), var(--surface);
+}
+.studio-eyebrow { display: block; margin-bottom: 12px; color: var(--secondary); font-size: 11px; letter-spacing: .5px; }
+.studio-eyebrow > span { margin: 0 8px; opacity: .45; }
+.pdd-studio .studio-page-heading h1 { margin: 0 0 8px; font-size: clamp(24px, 2.3vw, 32px); line-height: 1.3; font-weight: 650; letter-spacing: -.8px; }
+.pdd-studio .studio-page-heading p { font-size: 13px; line-height: 1.7; max-width: 520px; }
+.pdd-studio .pdd-intake-header-actions { gap: 10px; flex-wrap: wrap; min-width: 0; }
+.pdd-studio .pdd-intake-header-actions > button:not(.studio-add-shop) { padding: 10px 14px; border-radius: 10px; background: var(--control); color: var(--text); border-color: var(--border); }
+.pdd-studio .pdd-intake-header-actions .studio-add-shop { min-height: 40px; white-space: nowrap; }
+
+/* Common content surfaces, without changing data visibility or source tools. */
+.pdd-studio :is(.pdd-product, .portfolio-strategy, .portfolio-target, .pdd-candidate, .pdd-round-banner, .pdd-strategy-controls, .pdd-agent-search, .pdd-intake-empty, .portfolio-empty) { border-radius: 16px; border-color: var(--border); background-color: var(--surface); }
+.pdd-studio :is(.pdd-round-banner, .portfolio-selected-context, .pdd-directory-notice) { background: color-mix(in srgb, var(--accent) 5%, var(--surface)); }
+.pdd-studio .pdd-directory-notice { padding: 13px 16px; margin-bottom: 14px; border: 1px solid var(--border); border-radius: 12px; }
+.pdd-studio :is(.pdd-products, .pdd-metrics, .portfolio-strategies, .pdd-candidates) { gap: 16px; }
+.pdd-studio .pdd-product { padding: 16px; gap: 14px; transition: border-color 160ms ease, box-shadow 160ms ease; }
+.pdd-studio .pdd-product:hover { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); box-shadow: var(--card-shadow); }
+.pdd-studio .pdd-thumb, .pdd-studio .pdd-placeholder { width: 96px; height: 112px; border-radius: 10px; }
+.pdd-studio .pdd-placeholder-large { width: 100%; height: 160px; }
+.pdd-studio .pdd-image-button { border-radius: 10px; overflow: hidden; }
+.pdd-studio .pdd-product-title { font-size: 13px; line-height: 1.65; font-weight: 550; }
+.pdd-studio .pdd-product-value strong { font-size: 18px; font-variant-numeric: tabular-nums; }
+.pdd-studio .pdd-chip { border-radius: 5px; padding: 3px 6px; }
+.pdd-studio .pdd-product-bottom { margin-top: 11px; }
+.pdd-studio .pdd-search { min-height: 40px; box-sizing: border-box; padding: 10px 13px; border-radius: 11px; background: var(--control); }
+.pdd-studio :is(.pdd-reset, .pdd-export, .pdd-pagination button, .warehouse-chart-button, .warehouse-back-button, .warehouse-sku-button) { border-radius: 9px; min-height: 34px; padding: 8px 12px; background: var(--control); border-color: var(--border); }
+.pdd-studio :is(.pdd-reset, .pdd-export, .pdd-pagination button, .warehouse-chart-button):hover:not(:disabled) { color: var(--accent); background: var(--interaction-hover); border-color: var(--border-strong); }
+.pdd-studio :is(.portfolio-table-wrap, .pdd-history-table-wrap, .pdd-table-scroll, .sku-table-scroll) { border-radius: 13px; border-color: var(--border); scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+.pdd-studio :is(.portfolio-table, .pdd-history-table, .pdd-products-table) { background: var(--surface); }
+.pdd-studio :is(.portfolio-table, .pdd-history-table, .pdd-products-table) th { padding: 13px 12px; background: var(--muted); color: var(--secondary); font-weight: 500; font-size: 11px; }
+.pdd-studio :is(.portfolio-table, .pdd-history-table, .pdd-products-table) td { padding: 14px 12px; border-bottom-color: color-mix(in srgb, var(--border) 70%, transparent); }
+.pdd-studio :is(.portfolio-table, .pdd-history-table, .pdd-products-table) tbody tr:hover { background: var(--interaction-hover); }
+.pdd-studio .pdd-history-table .warehouse-action-cell { background: var(--surface); }
+.pdd-studio .pdd-history-table tr:hover .warehouse-action-cell { background: var(--interaction-hover); }
+.pdd-studio :is(.pdd-evidence, .warehouse-details, .warehouse-more, .pdd-arrivals-legacy) > summary { padding-block: 11px; }
+.pdd-studio .warehouse-more { margin: 0 0 12px; padding-inline: 2px; }
+.pdd-studio .warehouse-more > summary { font-size: 12px; }
+.pdd-studio .portfolio-target { padding: 16px 18px; }
+.pdd-studio .portfolio-strategy { padding: 20px; }
+
+/* Agent composer and explicit collection status remain functional. */
+.pdd-studio .pdd-agent-search { margin-bottom: 18px; overflow: hidden; border-color: color-mix(in srgb, var(--accent) 23%, var(--border)); background: var(--surface); }
+.pdd-studio .pdd-agent-heading { padding: 17px 20px; gap: 12px; }
+.pdd-studio .pdd-agent-heading strong { color: var(--accent); font-size: 14px; }
+.pdd-studio .pdd-agent-body { padding: 0 20px 18px; }
+.pdd-studio .pdd-agent-compose { gap: 10px; }
+.pdd-studio .pdd-agent-compose input { min-height: 44px; box-sizing: border-box; background: var(--background); border-radius: 11px; border-color: var(--border); padding: 11px 14px; }
+.pdd-studio .pdd-agent-compose button[type="submit"] { padding-inline: 18px; border-radius: 11px; background: var(--accent); color: var(--background); border-color: transparent; }
+.pdd-studio .pdd-agent-question { padding: 13px 16px; border-radius: 12px; background: var(--muted); }
+.pdd-studio .pdd-agent-card { padding: 14px; border-radius: 13px; background: var(--background); border-color: var(--border); }
+.pdd-studio .pdd-agent-context button { border-radius: 20px; background: var(--control); padding: 7px 12px; }
+.pdd-studio .collection-control { background: var(--surface); border: 1px solid var(--border); border-radius: 13px; padding: 16px; }
+.pdd-studio .collection-control.collection-simple { padding: 13px 16px; margin: 0 0 14px; gap: 12px; }
+.pdd-studio .collection-control :is(.collection-start, .collection-actions > button:first-child) { background: var(--accent); color: var(--background); border-color: transparent; font-weight: 600; border-radius: 9px; }
+.pdd-studio .collection-summary strong { color: var(--chart-6); }
+.pdd-studio .collection-error { color: var(--negative); }
+.pdd-studio :is(.collection-completion, .collection-manual-recovery-released) { background: color-mix(in srgb, var(--positive) 7%, var(--surface)); color: var(--positive); border-color: color-mix(in srgb, var(--positive) 25%, var(--border)); }
+.pdd-studio :is(.collection-completion-incomplete, .collection-manual-recovery-result, .collection-review) { background: color-mix(in srgb, var(--chart-6) 6%, var(--surface)); color: var(--text); border-color: color-mix(in srgb, var(--chart-6) 32%, var(--border)); border-radius: 12px; }
+.pdd-studio .collection-manual-recovery-released { background: color-mix(in srgb, var(--positive) 7%, var(--surface)); border-color: color-mix(in srgb, var(--positive) 25%, var(--border)); }
+.pdd-studio :is(.collection-view-data, .collection-manual-recovery-button) { background: var(--control); color: var(--accent); border-color: var(--border); border-radius: 9px; }
+.pdd-studio .collection-process li, .pdd-studio .collection-process > small, .pdd-studio .collection-review li small { color: var(--secondary); }
+.pdd-studio .collection-process li > span:first-child { border-color: var(--border-strong); }
+.pdd-studio .collection-process li.collection-process-done { color: var(--positive); }
+.pdd-studio .collection-process-done > span:first-child { background: color-mix(in srgb, var(--positive) 10%, var(--surface)); }
+.pdd-studio .collection-process li.collection-process-current { color: var(--accent); }
+.pdd-studio .collection-process-current > span:first-child { background: var(--accent); color: var(--background); border-color: var(--accent) !important; }
+.pdd-studio .collection-process li:is(.collection-process-review, .collection-process-attention) { color: var(--chart-6); }
+.pdd-studio :is(.collection-process-review, .collection-process-attention) > span:first-child { background: color-mix(in srgb, var(--chart-6) 9%, var(--surface)); border-color: var(--chart-6) !important; }
+.pdd-studio .collection-review textarea { background: var(--control); border-color: var(--border); border-radius: 9px; }
+.pdd-studio .collection-review .collection-review-continue { background: var(--accent); color: var(--background); border-color: transparent; }
+.pdd-studio .collection-progress-complete { background: var(--positive); }
+.pdd-studio .collection-progress-partial { background: var(--chart-6); }
+.pdd-studio .collection-progress-failed { background: var(--negative); }
+.pdd-studio .collection-progress-current-read { background: var(--accent); }
+
+/* The remaining workspaces use the same surfaces and action hierarchy. */
+.pdd-studio :is(.profit-opportunity, .profit-analysis, .profit-trial, .market-summary > div) { padding: 18px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); }
+.pdd-studio .profit-summary { padding: 17px 20px; border-radius: 12px; border-left-color: var(--accent); }
+.pdd-studio :is(.profit-primary, .market-primary) { background: var(--accent); color: var(--background); border-color: transparent; padding: 9px 13px; border-radius: 9px; }
+.pdd-studio :is(.profit-secondary, .profit-pagination button) { background: var(--control); border-color: var(--border); border-radius: 9px; }
+.pdd-studio .market-text-button { color: var(--accent); }
+.pdd-studio :is(.profit-controls input, .market-search input) { min-height: 40px; border-radius: 10px; background: var(--control); }
+.pdd-studio .market-summary { border-bottom: 0; gap: 12px; }
+.pdd-studio .market-summary strong { font-size: 29px; }
+.pdd-studio .market-table-wrap { border-radius: 13px; }
+.pdd-studio .market-table { background: var(--surface); }
+.pdd-studio .market-table tbody tr:hover { background: var(--interaction-hover); }
+
+/* Warehouse metrics and controls share one visual hierarchy. */
+.pdd-studio .pdd-warehouse { gap: 18px; }
+.pdd-studio .warehouse-priority-counts { gap: 12px; }
+.pdd-studio .warehouse-priority-counts > button { position: relative; min-height: 124px; padding: 18px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 13px; transition: border-color 160ms ease, background 160ms ease; }
+.pdd-studio .warehouse-priority-counts > button:hover { border-color: var(--border-strong); background: var(--control-hover); }
+.pdd-studio .warehouse-priority-counts > button strong { font-size: clamp(26px, 2.5vw, 35px); letter-spacing: -.8px; font-weight: 600; }
+.pdd-studio .warehouse-priority-counts > button span { margin-top: 12px; line-height: 1.5; }
+.pdd-studio .warehouse-priority-counts > button.warehouse-count-active { background: color-mix(in srgb, var(--accent) 9%, var(--surface)); border-color: color-mix(in srgb, var(--accent) 58%, var(--border)); }
+.pdd-studio .warehouse-priority-counts > button.warehouse-count-active strong { color: var(--accent); }
+.pdd-studio .warehouse-category-counts > button { background: var(--surface); border-radius: 11px; padding: 16px; }
+.pdd-studio .warehouse-category-counts > button.warehouse-category-active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 9%, var(--surface)); }
+.pdd-studio .warehouse-update-line { padding: 9px 0; }
+.pdd-studio .warehouse-update-line strong { font-size: 12px; }
+.pdd-studio .warehouse-tracking-note { padding: 12px 15px; border: 1px solid color-mix(in srgb, var(--chart-6) 25%, var(--border)); border-radius: 11px; background: color-mix(in srgb, var(--chart-6) 5%, var(--surface)); }
+.pdd-studio .warehouse-thumbnail { width: 76px; height: 76px; border-radius: 9px; background: var(--background); }
+.pdd-studio .warehouse-image-source { flex-basis: 76px; width: 76px; }
+.pdd-studio .warehouse-image, .pdd-studio .warehouse-missing-image { width: 76px; height: 76px; flex-basis: 76px; border-radius: 9px; }
+.pdd-studio .warehouse-focus-table .warehouse-number strong { font-size: 18px; }
+.pdd-studio .warehouse-focus-table .warehouse-increase { color: var(--positive); }
+.pdd-studio .warehouse-chart-button { color: var(--accent); font-size: 11px; }
+.pdd-studio .warehouse-await { padding: 20px; border-radius: 14px; background: var(--surface); }
+.pdd-studio .warehouse-await p { color: var(--secondary); font-size: 12px; line-height: 1.7; }
+
+/* Custom dialogs are portaled outside the page; these selectors only name
+   authored form content and never target the protected dialog container. */
+.pdd-shop-management .pdd-shop-management-row { background: var(--surface); border-radius: 13px; padding: 17px; }
+.pdd-shop-management .pdd-shop-management-tabs button { border-radius: 9px; }
+.pdd-shop-management .pdd-shop-management-tabs button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
+.pdd-shop-management .pdd-shop-management-search input { border-radius: 9px; }
+.pdd-shop-management .pdd-shop-management-confirm { border-radius: 13px; }
+.pdd-intake-form button[type="submit"] { border-radius: 10px; background: var(--accent); color: var(--background); border-color: transparent; }
+.pdd-intake-form :is(input, textarea) { border-radius: 10px; background: var(--control); }
+
+@media (min-width: 1350px) { .pdd-studio .pdd-products { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 1600px) { .pdd-studio .pdd-products { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 1200px) {
+ .pdd-studio { grid-template-columns: 184px minmax(0, 1fr); gap: 22px; }
+ .studio-sidebar { padding-right: 14px; }
+ .studio-brand { gap: 8px; }
+ .studio-brand strong { font-size: 17px; }
+ .pdd-studio .studio-page-heading { padding: 22px; }
+ .pdd-studio .pdd-products { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+ .pdd-studio .pdd-thumb, .pdd-studio .pdd-placeholder { width: 80px; height: 100px; }
+}
+@media (max-width: 980px) {
+ .pdd-studio { grid-template-columns: 64px minmax(0, 1fr); gap: 20px; }
+ .studio-sidebar { padding-right: 12px; }
+ .studio-brand { justify-content: center; padding: 0 0 20px; }
+ .studio-brand > span:last-child, .studio-navigation > button > span, .studio-navigation > button > small, .studio-sidebar-footer > button > span, .studio-local-badge { display: none; }
+ .pdd-studio .studio-create { font-size: 0; padding: 10px; }
+ .pdd-studio .studio-create > span { font-size: 23px; }
+ .studio-navigation > button, .studio-sidebar-footer > button { justify-content: center; padding: 12px; }
+ .studio-nav-label { font-size: 0; padding: 9px 0; }
+ .studio-navigation > .studio-nav-label:nth-of-type(2) { margin-top: 8px; border-top: 1px solid var(--border); }
+ .pdd-studio .studio-page-heading { align-items: flex-start; }
+ .pdd-studio .warehouse-priority-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+ .pdd-studio .pdd-products { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 650px) {
+ .pdd-studio { display: flex; flex-direction: column; gap: 18px; padding-top: 14px; }
+ .studio-sidebar { position: static; width: 100%; max-height: none; box-sizing: border-box; padding: 0; border: 0; overflow: visible; }
+ .studio-brand { justify-content: flex-start; padding: 0 0 16px; }
+ .studio-brand > span:last-child { display: block; }
+ .pdd-studio .studio-create { display: none; }
+ .studio-navigation { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding: 0; }
+ .studio-nav-label { display: none; }
+ .studio-sidebar-footer { display: flex; margin: 10px 0 0; padding: 0; border: 0; }
+ .studio-sidebar-footer > button { width: auto; gap: 7px; padding: 8px; font-size: 11px; }
+ .studio-sidebar-footer > button > span { display: block; }
+ .studio-sidebar-footer > button > span:last-child { display: none; }
+ .studio-navigation > button { justify-content: flex-start; gap: 7px; min-width: 0; min-height: 40px; padding: 9px 8px; font-size: 11px; background: var(--surface); border-color: var(--border); }
+ .studio-navigation > button > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+ .studio-navigation .studio-icon { width: 15px; height: 15px; }
+ .studio-content { width: 100%; }
+ .pdd-studio .studio-page-heading { padding: 20px 18px; border-radius: 14px; gap: 16px; margin-bottom: 16px; }
+ .studio-eyebrow { margin-bottom: 9px; font-size: 10px; }
+ .pdd-studio .studio-page-heading h1 { font-size: 25px; }
+ .pdd-studio .studio-page-heading p { font-size: 12px; }
+ .pdd-studio .pdd-intake-header-actions { width: 100%; justify-content: flex-start; gap: 8px; }
+ .pdd-studio .pdd-intake-header-actions > button { width: auto; }
+ .pdd-studio .warehouse-priority-counts { gap: 8px; }
+ .pdd-studio .warehouse-priority-counts > button { min-height: 115px; padding: 15px 12px; }
+ .pdd-studio .warehouse-priority-counts > button strong { font-size: 29px; }
+ .pdd-studio .warehouse-priority-counts > button span { font-size: 11px; }
+ .pdd-studio .pdd-agent-heading { flex-wrap: wrap; padding: 14px; }
+ .pdd-studio .pdd-agent-body { padding: 0 14px 14px; }
+ .pdd-studio .pdd-product { padding: 14px; }
+}
+@media (prefers-reduced-motion: reduce) {
+ .pdd-studio :is(.studio-create, .studio-add-shop, .studio-navigation > button, .pdd-product, .warehouse-priority-counts > button) { transition: none; }
+}
+@media print {
+ .pdd-studio { display: block; padding: 0; }
+ .pdd-studio .studio-sidebar { display: none; }
+ .pdd-studio .studio-page-heading { background: none; border: 0; padding: 0 0 18px; }
+ .pdd-studio .pdd-intake-header-actions > button { display: none; }
+}

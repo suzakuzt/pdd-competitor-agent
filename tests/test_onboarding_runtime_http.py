@@ -41,6 +41,8 @@ class CollectionStub(OtherServiceStub):
     """Model the service boundary; validation internals have separate unit tests."""
     def __init__(self, project, publisher=None):
         super().__init__(project, publisher)
+        self.state = {'batch_runs': []}
+        self.lock = threading.RLock()
         self.calls = []
         self.errors = {}
         self.task = {'id': ONBOARD_ID, 'target_id': TARGET_ID, 'status': 'running',
@@ -48,6 +50,9 @@ class CollectionStub(OtherServiceStub):
         self.start_reply = (202, self.task)
         self.cancel_reply = (202, {**self.task, 'status': 'cancelling'})
         self.target_has_task = False
+
+    def start_loop(self):
+        pass
 
     def _record(self, method, value):
         self.calls.append((method, deepcopy(value)))
@@ -111,6 +116,23 @@ class CollectionStub(OtherServiceStub):
         self._record('shop_directory', {})
         return {'status': 'ok', 'targets': [], 'onboardings': [deepcopy(self.task)]}
 
+    def recover_exception(self, payload):
+        self._record('recover_exception', payload)
+        if not isinstance(payload, dict) or set(payload) != {'shop_id', 'id'}:
+            raise ValueError('SYNTHETIC recovery fields')
+        self._identifier(payload['shop_id'], 'shop_', 24)
+        self._identifier(payload['id'], 'collect_', 32)
+        return 200, {'status': 'released', 'shop_id': payload['shop_id'], 'id': payload['id'],
+                     'manual_recovery': {'status': 'released', 'shop_id': payload['shop_id'], 'job_id': payload['id']}}
+
+    def resume_save(self, payload):
+        self._record('resume_save', payload)
+        if not isinstance(payload, dict) or set(payload) != {'shop_id', 'id'}:
+            raise ValueError('SYNTHETIC save recovery fields')
+        self._identifier(payload['shop_id'], 'shop_', 24)
+        self._identifier(payload['id'], 'collect_', 32)
+        return 202, {'status': 'pending', 'shop_id': payload['shop_id'], 'id': payload['id']}
+
 
 class OnboardingHTTPTests(unittest.TestCase):
     def setUp(self):
@@ -144,7 +166,8 @@ class OnboardingHTTPTests(unittest.TestCase):
             ready.set()
             return self.server
 
-        def collection_factory(project, publisher=None):
+        def collection_factory(project, publisher=None, *, autostart=True):
+            self.assertFalse(autostart)
             self.assertEqual(Path(project), self.project.resolve())
             self.collection.publisher = publisher
             return self.collection
@@ -160,6 +183,10 @@ class OnboardingHTTPTests(unittest.TestCase):
             patch('pdd_monitor.agent_service.AgentService', OtherServiceStub),
             patch('pdd_monitor.competitor_service.CompetitorService', OtherServiceStub),
             patch('pdd_monitor.collection_service.CollectionService', side_effect=collection_factory),
+            # Daily analysis has its own tests; its periodic catalog read is not
+            # an onboarding HTTP dispatch and must not race this call ledger.
+            patch('pdd_monitor.agent_daily.DailyAgent.start'),
+            patch('pdd_monitor.backup_scheduler.BackupScheduler.start'),
             patch.object(dashboard_runtime, 'build_dashboard', side_effect=AssertionError('Publishing is forbidden')),
             patch.object(dashboard_runtime, 'ThreadingHTTPServer', side_effect=factory),
         ):
@@ -225,6 +252,28 @@ class OnboardingHTTPTests(unittest.TestCase):
         self.assertNotIn('Access-Control-Allow-Origin', headers)
         self.assertTrue(callable(self.collection.publisher))
         self.assertFalse((self.project / 'state').exists())
+        self.assertFalse((self.project / 'data').exists())
+
+    def test_manual_recovery_http_is_exact_shop_bound_and_requires_same_origin(self):
+        payload = {'shop_id': 'shop_' + 'a' * 24, 'id': 'collect_' + 'b' * 32}
+        code, body, headers = self.request('POST', '/__pdd_collection_recover', payload)
+        self.assertEqual((code, body['status']), (200, 'released'))
+        self.assertEqual(body['manual_recovery']['job_id'], payload['id'])
+        self.assertEqual(self.collection.calls, [('recover_exception', payload)])
+        self.collection.calls.clear()
+        code, _, _ = self.request('POST', '/__pdd_collection_recover', payload,
+                                  headers={'Origin': 'https://other.invalid', 'Sec-Fetch-Site': 'cross-site'})
+        self.assertEqual(code, 403)
+        self.assertEqual(self.collection.calls, [])
+        self.assertNotIn('Access-Control-Allow-Origin', headers)
+
+    def test_manual_save_resume_http_only_forwards_ids_and_returns_async_receipt(self):
+        payload = {'shop_id': 'shop_' + 'a' * 24, 'id': 'collect_' + 'b' * 32}
+        code, body, _ = self.request('POST', '/__pdd_collection_resume_save', payload)
+        self.assertEqual((code, body['status']), (202, 'pending'))
+        self.assertEqual(self.collection.calls, [('resume_save', payload)])
+        code, _, _ = self.request('POST', '/__pdd_collection_resume_save', {**payload, 'workspace': 'C:/secret'})
+        self.assertEqual(code, 422)
         self.assertFalse((self.project / 'data').exists())
 
     def test_job_query_forwards_only_id_and_returns_flat_task(self):

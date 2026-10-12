@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {focusCategory,focusView,focusRows,focusSortLabel,nextFocusSort,focusComparisonCounts,comparisonValue,comparisonDate,displayClueSeries,formatGrowth} from '../src/content/dashboard/warehouse-focus-model.js';
+import {focusCategory,focusView,focusRows,focusSortLabel,nextFocusSort,focusComparisonCounts,comparisonValue,comparisonDate,comparisonInterval,displayClueSeries,formatGrowth} from '../src/content/dashboard/warehouse-focus-model.js';
 const exact=value=>({sales_label:'已拼',sales_unit:'件',sales_precision:'exact_display',sales_value:value,sales_raw:`已拼${value}件`});
 test('five sales classes keep exact threshold, true zero, other labels and unknown separate',()=>{
  assert.deepEqual([11,10,1,0].map(value=>focusCategory(exact(value))),['yipin_gt10','yipin_1to10','yipin_1to10','yipin_zero']);
@@ -20,7 +20,7 @@ test('focus query stays within selected run and historical selection cannot leak
 });
 test('rapid view preserves confirmed and provisional evidence and uses selected comparison',()=>{
  const rows=[{title:'old product',category:'yipin_gt10',yipin_value:100,observation_id:1,yesterday_match_basis:'confirmed_goods_id',yesterday_delta:10,yesterday_rapid_growth:true,day_before_yesterday_delta:5,day_before_yesterday_rapid_growth:false},{title:'weak clue',category:'yipin_gt10',yipin_value:50,observation_id:2,yesterday_match_basis:'provisional_title_image',yesterday_delta:20,yesterday_rapid_growth:true}];
- assert.deepEqual(focusRows(rows,'rapid').map(r=>r.observation_id),[2,1]);
+ assert.deepEqual(focusRows(rows,'rapid','','yesterday').map(r=>r.observation_id),[2,1]);
  assert.equal(focusRows(rows,'rapid','','day_before_yesterday').length,0);
  assert.deepEqual(focusComparisonCounts(rows,'yesterday'),{increased:2,confirmed:1,provisional:1,comparable:2,confirmedComparable:1,provisionalComparable:1});
  assert.equal(focusRows(rows,'yipin_gt10','old')[0].observation_id,1);
@@ -48,12 +48,12 @@ test('missing comparison is unknown and zero baseline never shows infinite growt
 
 test('rapid picking table excludes exact ten even when zero-base growth flag is true',()=>{
  const rows=[{category:'yipin_1to10',yipin_value:10,yesterday_rapid_growth:true,yesterday_delta:10},{category:'yipin_gt10',yipin_value:15,yesterday_rapid_growth:true,yesterday_delta:15}];
- assert.deepEqual(focusRows(rows,'rapid').map(r=>r.yipin_value),[15]);
+ assert.deepEqual(focusRows(rows,'rapid','','yesterday').map(r=>r.yipin_value),[15]);
 });
 
 test('positive display change count and picking lane include small rises but exclude zero and low sellers',()=>{
  const rows=[{category:'yipin_gt10',yipin_value:21,yesterday_delta:1},{category:'yipin_gt10',yipin_value:25,yesterday_delta:0},{category:'yipin_gt10',yipin_value:30,yesterday_delta:null},{category:'yipin_1to10',yipin_value:5,yesterday_delta:5}];
- assert.equal(focusComparisonCounts(rows.filter(r=>r.category==='yipin_gt10'),'yesterday').increased,1);assert.deepEqual(focusRows(rows,'rising').map(r=>r.yipin_value),[21]);
+ assert.equal(focusComparisonCounts(rows.filter(r=>r.category==='yipin_gt10'),'yesterday').increased,1);assert.deepEqual(focusRows(rows,'rising','','yesterday').map(r=>r.yipin_value),[21]);
 });
 
 test('explicit increase sorting is numeric, stable and never mutates source cards',()=>{
@@ -91,4 +91,42 @@ test('column switch starts descending and each active header toggles direction',
  const first=nextFocusSort(null,'delta'),second=nextFocusSort(first,'delta'),other=nextFocusSort(second,'growth_rate');
  assert.deepEqual(first,{field:'delta',direction:'desc'});assert.deepEqual(second,{field:'delta',direction:'asc'});assert.deepEqual(other,{field:'growth_rate',direction:'desc'});
  assert.equal(focusSortLabel(second),'增加升序');assert.equal(focusSortLabel(other),'涨幅降序');assert.equal(focusSortLabel(null,'rising'),'增量降序');assert.equal(focusSortLabel(null),'销量降序');
+});
+
+const gapFixture=()=>{
+ const dates=['2026-10-09','2026-10-10','2026-10-11'];
+ const days=dates.map((date,index)=>({shop_id:'A',run_id:`run${index}`,date,is_complete:index!==1,observed_from:`${date}T02:00:00Z`,observed_to:`${date}T03:00:00Z`}));
+ const records=days.map((day,index)=>({...exact([20,999,50][index]),...day,observation_id:index+1,title:'同店原卡',goods_id:'123',identity_status:'unique_goods_id',observed_at:`${day.date}T02:30:00Z`,observed_at_precision:'card_read',image_url:'https://example.test/product.jpg'}));
+ const runs=days.map(day=>({...day,status:day.is_complete?'complete':'partial',end_boundary_observed:day.is_complete}));
+ return {warehouse_days:{rows:days},warehouse_records:{rows:records},runs:{rows:runs}};
+};
+test('old snapshots and selected historical dates compare Oct 11 to Oct 9 skipping incomplete Oct 10',()=>{
+ const queries=gapFixture(),view=focusView(queries,'A'),row=view.rows[0];
+ assert.equal(row.previous_baseline_date,'2026-10-09');assert.equal(row.previous_baseline_run_id,'run0');assert.equal(row.previous_delta,30);assert.equal(row.previous_comparison_days,2);assert.equal(row.previous_match_basis,'confirmed_goods_id');assert.equal(row.previous_daily_delta,15);assert.equal(row.previous_rapid_growth,true);
+ assert.equal(comparisonDate(view.date,'previous',null,view.rows),'2026-10-09');assert.equal(comparisonInterval(view.date,'previous',null,view.rows),'2026-10-09 → 2026-10-11 · 间隔 2 天');
+ assert.equal(comparisonDate(view.date,'yesterday'),'2026-10-10');assert.equal(comparisonDate(view.date,'day_before_yesterday'),'2026-10-09');assert.equal(focusView(queries,'A','2026-10-09').rows[0].previous_status,'missing_baseline');
+ assert.equal(Object.hasOwn(queries.warehouse_records.rows[2],'previous_delta'),false);
+});
+test('actual 24h rate uses observation times instead of dividing by calendar dates; unknown precision disables rapid flag',()=>{
+ const queries=gapFixture();queries.warehouse_records.rows[2].observed_at='2026-10-11T14:30:00Z';queries.runs.rows[2].observed_to='2026-10-11T14:31:00Z';
+ let row=focusView(queries,'A').rows[0];assert.equal(row.previous_interval_days,2.5);assert.equal(row.previous_daily_delta,12);assert.ok(Math.abs(row.previous_daily_growth_rate-(Math.pow(2.5,1/2.5)-1))<1e-10);
+ queries.warehouse_records.rows[0].observed_at_precision='run_window';row=focusView(queries,'A').rows[0];assert.equal(row.previous_delta,30);assert.equal(row.previous_daily_delta,null);assert.equal(row.previous_rapid_growth,false);
+ queries.warehouse_records.rows[2].observed_at='2026-10-09T01:30:00Z';row=focusView(queries,'A').rows[0];assert.equal(row.previous_status,'time_unverified');assert.equal(row.previous_delta,null);
+});
+test('older fallback cannot borrow another shop, partial source run or another run on selected date',()=>{
+ const queries=gapFixture();queries.warehouse_records.rows[0].shop_id='B';
+ assert.equal(focusView(queries,'A').rows[0].previous_delta,null);
+ queries.warehouse_records.rows[0].shop_id='A';queries.runs.rows[0].status='partial';assert.equal(focusView(queries,'A').rows[0].previous_delta,null);
+ queries.runs.rows[0].status='complete';queries.warehouse_records.rows.push({...queries.warehouse_records.rows[2],run_id:'uncanonical',observation_id:90});assert.equal(focusView(queries,'A').rows.length,1);
+});
+test('identity conflicts and duplicate original cards never fabricate previous comparison; title image match stays provisional',()=>{
+ const queries=gapFixture();queries.warehouse_records.rows.forEach(row=>{row.goods_id=null;row.identity_status='provisional';});
+ let row=focusView(queries,'A').rows[0];assert.equal(row.previous_match_basis,'provisional_title_image');assert.equal(row.previous_delta,30);
+ queries.warehouse_records.rows.push({...queries.warehouse_records.rows[0],observation_id:20});row=focusView(queries,'A').rows[0];assert.equal(row.previous_status,'ambiguous_identity');assert.equal(row.previous_delta,null);
+ queries.warehouse_records.rows.pop();queries.warehouse_records.rows[0].goods_id='abc';queries.warehouse_records.rows[2].goods_id='def';row=focusView(queries,'A').rows[0];assert.equal(row.previous_delta,null);
+});
+test('previous clue and explicit day-before clue deduplicate the same card and preserve Oct 10 as missing',()=>{
+ const fields={baseline_date:'2026-10-09',baseline_observation_id:1,baseline_value:20,match_basis:'provisional_title_image',status:'comparable'};
+ const row={date:'2026-10-11',run_id:'new',observation_id:3,yipin_value:50,...Object.fromEntries(['previous','day_before_yesterday'].flatMap(prefix=>Object.entries(fields).map(([key,value])=>[`${prefix}_${key}`,value])))};
+ const series=displayClueSeries(row);assert.deepEqual(series.observationIds,[1,3]);assert.deepEqual(series.plot.map(point=>point.display_yipin),[20,null,50]);assert.equal(series.plot[1].missing_day,true);
 });

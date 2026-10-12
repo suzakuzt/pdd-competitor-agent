@@ -41,8 +41,10 @@ class DashboardSnapshotAcceptance(unittest.TestCase):
                 patch('pdd_monitor.collection_log._now', return_value=datetime(2026, 10, 7, tzinfo=timezone.utc)), \
                 patch('pdd_monitor.artist_heat._now', return_value=timestamp), \
                 patch('pdd_monitor.profit_lab._now', return_value=timestamp), \
-                patch('pdd_monitor.trend_backtest.datetime', wraps=datetime) as backtest_clock:
+                patch('pdd_monitor.trend_backtest.datetime', wraps=datetime) as backtest_clock, \
+                patch('pdd_monitor.trend_nextday.datetime', wraps=datetime) as nextday_clock:
             backtest_clock.now.return_value = datetime(2026, 10, 7, tzinfo=timezone.utc)
+            nextday_clock.now.return_value = datetime(2026, 10, 7, tzinfo=timezone.utc)
             in_memory = build_dashboard_snapshot(self.data, self.output, write_output=False)
             self.assertEqual(self.output.read_bytes(), original)
             self.assertFalse((self.root / 'state/trend_decisions/decisions.json').exists())
@@ -300,6 +302,7 @@ class DashboardSnapshotAcceptance(unittest.TestCase):
         self.assertEqual(assets[0]["data_url"], "data:image/png;base64," + base64.b64encode(PNG).decode("ascii"))
         self.assertEqual(snapshot["queries"]["image_assets"]["payloadColumns"], ["data_url"])
         self.assertTrue(all(row["image_content_status"] == "verified_local" for row in observations))
+        self.assertTrue(all(row['image_available_at'] is not None for row in observations))
         self.assertTrue(all("data_url" not in row for row in observations))
         groups = snapshot["queries"]["candidate_groups"]["rows"]
         self.assertEqual(len(groups), 1)
@@ -307,6 +310,16 @@ class DashboardSnapshotAcceptance(unittest.TestCase):
         self.assertEqual(sum(row["is_trigger"] for row in groups[0]["members"]), 1)
         self.assertFalse(groups[0]["same_design_confirmed"])
         self.assertEqual(before, self.hashes())
+
+    def test_image_availability_uses_later_card_binding_and_content_time(self):
+        from pdd_monitor.dashboard_data import _image_available_at
+        self.assertEqual(_image_available_at({'created_at': '2026-10-08T08:00:00Z'},
+            {'created_at': '2026-10-07T22:00:00-04:00'}), '2026-10-08T08:00:00Z')
+        self.assertEqual(_image_available_at({'created_at': '2026-10-08T08:00:00Z'},
+            {'created_at': '2026-10-09T02:00:00+08:00'}), '2026-10-08T18:00:00Z')
+        for value in (None, '', 'invalid', '2026-10-08T08:00:00'):
+            self.assertIsNone(_image_available_at({'created_at': value},
+                {'created_at': '2026-10-08T08:00:00Z'}))
 
     def test_image_sha_corruption_rejects_without_replacing_previous_snapshot(self):
         self.make_run(["已拼11件"], image=True)
@@ -345,10 +358,13 @@ class DashboardSnapshotAcceptance(unittest.TestCase):
         result = self.export()
         for key, value in identity.items():
             self.assertEqual(result[key], value)
-        self.assertEqual(set(result["queries"]), {"observations", "runs", "candidate_groups", "image_assets", "run_history", "comparison_summaries", "comparison_items", "collection_attempts", "collection_schedule", "new_arrival_items", "new_arrival_summary", "competitor_shops", "competitor_products", "competitor_dimensions", "competitor_strategy", "competitor_targets", "artist_watchlist", "artist_research_summary", "artist_source_channels", "artist_heat_people", "artist_heat_history", "artist_heat_summary", "artist_heat_sources", "profit_opportunities", "profit_opportunity_summary", "profit_trials", "profit_trial_summary", "product_table_shops", "product_table_items", "warehouse_days", "warehouse_records", "warehouse_watch_records", "warehouse_tracks", "warehouse_points", "warehouse_focus_summary", "warehouse_focus_items", "warehouse_display_history", "trend_signals", "trend_signal_summary", "trend_decision_records", "trend_decision_summary", "trend_backtest_summary", "trend_backtest_metrics", "trend_backtest_windows", "trend_backtest_selection", "trend_forecasts", "trend_forecast_summary"})
+        self.assertEqual(set(result["queries"]), {"observations", "runs", "candidate_groups", "image_assets", "run_history", "comparison_summaries", "comparison_items", "collection_attempts", "collection_schedule", "new_arrival_items", "new_arrival_summary", "competitor_shops", "competitor_products", "competitor_dimensions", "competitor_strategy", "competitor_targets", "artist_watchlist", "artist_research_summary", "artist_source_channels", "artist_heat_people", "artist_heat_history", "artist_heat_summary", "artist_heat_sources", "profit_opportunities", "profit_opportunity_summary", "profit_trials", "profit_trial_summary", "product_table_shops", "product_table_items", "warehouse_days", "warehouse_records", "warehouse_watch_records", "warehouse_tracks", "warehouse_points", "warehouse_focus_summary", "warehouse_focus_items", "warehouse_display_history", "warehouse_new_product_clues", "warehouse_new_product_summary", "trend_signals", "trend_signal_summary", "trend_decision_records", "trend_decision_summary", "trend_backtest_summary", "trend_backtest_metrics", "trend_backtest_windows", "trend_backtest_selection", "trend_forecasts", "trend_forecast_summary", "trend_nextday_predictions", "trend_nextday_validation", "trend_nextday_summary", "market_research_records", "market_research_summary"})
+        self.assertEqual(result['queries']['market_research_records']['rows'], [])
+        self.assertEqual(result['queries']['market_research_summary']['rows'][0]['database_status'], 'not_created')
+        self.assertFalse((self.root / 'state/market_research').exists())
         self.assertFalse((self.root / 'state/trend_decisions/decisions.json').exists())
         for name in ('trend_backtest_summary', 'trend_backtest_metrics',
-                     'trend_backtest_windows', 'trend_backtest_selection', 'trend_forecasts', 'trend_forecast_summary'):
+                     'trend_backtest_windows', 'trend_backtest_selection', 'trend_forecasts', 'trend_forecast_summary', 'trend_nextday_predictions', 'trend_nextday_validation', 'trend_nextday_summary'):
             self.assertEqual(result['queries'][name]['source']['classification'], 'derived')
         # Exporting a one-day store must never invent measured recommendation
         # accuracy or create a prospective decision as a read side effect.

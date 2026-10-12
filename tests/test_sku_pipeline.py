@@ -426,7 +426,8 @@ class SkuWorkerTests(unittest.TestCase):
                 self.assertEqual(progress['stage'], 'image_validation')
                 return Path('synthetic.zip'), Path('synthetic.json'), summary
             fake_release = SimpleNamespace(prepare=inspect_preparation, apply=inspect_commit)
-            with patch.dict('sys.modules', {'release_snapshot': fake_release}), \
+            with patch('scripts.release_snapshot.prepare', side_effect=inspect_preparation), \
+                 patch('scripts.release_snapshot.apply', side_effect=inspect_commit), \
                  patch('pdd_monitor.collection_worker.capture_control._resolve_shop', return_value=resolved), \
                  patch('pdd_monitor.collection_worker.capture_control.begin', return_value=prepared), \
                  patch('pdd_monitor.collection_worker.capture_control.renew'), \

@@ -23,10 +23,13 @@ class EntryWorkerTests(unittest.TestCase):
             (directory / 'browser_result.json').write_text(json.dumps({'status': status, 'reason': reason}), encoding='utf-8')
             capture = {'acquired': True, 'job_id': 'capture_' + 'c' * 32,
                        'session_directory': str(root / 'sources/synthetic'), 'session_options': {'sourceUrl': canonical}}
+            process = SimpleNamespace(returncode=0, poll=lambda: 0)
+            events = []
             with patch('pdd_monitor.collection_worker.capture_control._resolve_shop', return_value={'shop_name': 'SYNTHETIC_ONLY', 'source_url': canonical}), \
                  patch('pdd_monitor.collection_worker.capture_control.begin', return_value=capture), \
-                 patch('pdd_monitor.collection_worker.capture_control.abandon') as abandon, \
-                 patch('pdd_monitor.collection_worker._start_shop_browser', return_value=SimpleNamespace(returncode=0)), patch('pdd_monitor.collection_worker._close_shop_browser'), \
+                 patch('pdd_monitor.collection_worker.capture_control.abandon', side_effect=lambda *args: events.append('abandon')) as abandon, \
+                 patch('pdd_monitor.collection_worker._start_shop_browser', return_value=process), \
+                 patch('pdd_monitor.collection_worker._close_shop_browser', side_effect=lambda *args: events.append('closed')), \
                  patch('pdd_monitor.collection_worker.capture_control.check') as gate, \
                  patch('pdd_monitor.collection_worker.image_package') as images:
                 result = work(root, job_id)
@@ -36,7 +39,9 @@ class EntryWorkerTests(unittest.TestCase):
             self.assertEqual(request['capture']['session_options']['sourceUrl'], canonical)
             self.assertEqual(result['status'], status)
             self.assertEqual(result['reason'], reason)
+            self.assertTrue(result['capture_lock_released'])
             abandon.assert_called_once_with(root, capture['job_id'], reason)
+            self.assertEqual(events[:2], ['closed', 'abandon'])
             gate.assert_not_called()
             images.assert_not_called()
             self.assertFalse((root / 'data').exists())

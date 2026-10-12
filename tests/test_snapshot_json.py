@@ -14,10 +14,10 @@ def standard(value):
 
 class SnapshotJsonTests(unittest.TestCase):
     def test_unicode_nested_values_format_and_newline(self):
-        value = {'店铺': '示例店铺😀', 'cards': [{'价格': 4.5, '销量': None, 'yes': True}], 'empty': [], 'tuple': (1, 2)}
+        value = {'店铺': '润少😀', 'cards': [{'价格': 4.5, '销量': None, 'yes': True}], 'empty': [], 'tuple': (1, 2)}
         actual = snapshot_json.dumps_bytes(value)
         self.assertEqual(actual, standard(value))
-        self.assertIn('示例店铺😀'.encode('utf-8'), actual)
+        self.assertIn('润少😀'.encode('utf-8'), actual)
         self.assertTrue(actual.endswith(b'\n'))
         self.assertFalse(actual.endswith(b'\n\n'))
 
@@ -94,6 +94,60 @@ class SnapshotJsonTests(unittest.TestCase):
     def test_float_values_are_equal_even_when_exponent_spelling_differs(self):
         value = [1e-6, 1e100, -0.0, 5e-324, 1.7976931348623157e308]
         self.assertEqual(json.loads(snapshot_json.dumps_bytes(value)), json.loads(standard(value)))
+
+    def test_compact_preserves_all_rows_fields_unicode_and_wide_integers(self):
+        value = {'queries': {'原卡': {'rows': [
+            {'observation_id': 1, 'original': {'rawText': '已拼11件\n3人想拼'},
+             'unknown': None, 'wide_integer': 10 ** 100},
+            {'observation_id': 2, 'image_url': 'SYNTHETIC IMAGE', 'zero': 0}]}}}
+        for backend in (snapshot_json._orjson, None):
+            with self.subTest(native=backend is not None), patch.object(snapshot_json, '_orjson', backend):
+                compact = snapshot_json.dumps_bytes(value, compact=True)
+                self.assertEqual(json.loads(compact), value)
+                self.assertLess(len(compact), len(snapshot_json.dumps_bytes(value)))
+                self.assertTrue(compact.endswith(b'\n'))
+                self.assertNotIn(b'\n ', compact)
+                self.assertIn('原卡'.encode('utf-8'), compact)
+
+    def test_compact_retains_nonfinite_cycle_and_type_rejections(self):
+        cycle = []
+        cycle.append(cycle)
+        for backend in (snapshot_json._orjson, None):
+            with self.subTest(native=backend is not None), patch.object(snapshot_json, '_orjson', backend):
+                for value in ({'nested': [float('inf')]}, cycle):
+                    with self.assertRaises(ValueError):
+                        snapshot_json.dumps_bytes(value, compact=True)
+                with self.assertRaises(TypeError):
+                    snapshot_json.dumps_bytes({'unsupported': datetime(2026, 10, 8)}, compact=True)
+        with self.assertRaises(TypeError):
+            snapshot_json.dumps_bytes({}, compact='true')
+
+    def test_identity_bom_and_missing_optional_decoder_keep_exact_fields(self):
+        source = b'\xef\xbb\xbf' + json.dumps({'id': '合成店铺', 'buildStatus': 'complete',
+                            'queries': {'old': {'rows': [{'wide': 10 ** 100}]}}}, ensure_ascii=False).encode('utf-8')
+        for backend in (snapshot_json._orjson, None):
+            with self.subTest(native=backend is not None), patch.object(snapshot_json, '_orjson', backend):
+                self.assertEqual(snapshot_json.loads_identity_bytes(source, ('id', 'buildStatus', 'absent')),
+                                 {'id': '合成店铺', 'buildStatus': 'complete'})
+
+    def test_unusual_historical_identity_retains_exact_numbers_and_types(self):
+        value = {'id': 10 ** 100, 'buildStatus': {'legacy': [None, True, 1.5]}}
+        source = json.dumps(value).encode('utf-8')
+        for backend in (snapshot_json._orjson, None):
+            with self.subTest(native=backend is not None), patch.object(snapshot_json, '_orjson', backend):
+                self.assertEqual(snapshot_json.loads_identity_bytes(source, tuple(value)), value)
+
+    def test_identity_rejects_nonfinite_numbers_even_in_discarded_queries(self):
+        for backend in (snapshot_json._orjson, None):
+            for token in ('NaN', 'Infinity', '-Infinity', '1e400'):
+                with self.subTest(native=backend is not None, token=token), patch.object(snapshot_json, '_orjson', backend):
+                    with self.assertRaises(ValueError):
+                        snapshot_json.loads_identity_bytes((' {"id":"SYNTHETIC","queries":{"bad":' + token + '}}').encode('utf-8'), ('id',))
+
+    def test_identity_rejects_malformed_scalar_and_wrong_encoding(self):
+        for source in (b'{', b'[]', b'null', '中文'.encode('utf-16')):
+            with self.subTest(source=source), self.assertRaises((ValueError, UnicodeError)):
+                snapshot_json.loads_identity_bytes(source, ('id',))
 
 
 if __name__ == '__main__':

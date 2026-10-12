@@ -57,3 +57,43 @@ test('transport failure is not misreported as an expired link',async()=>{
  const error=new Error('SYNTHETIC transport failure');
  await assert.rejects(waitForStorefront({evaluate:async()=>{throw error;}},options),e=>e===error&&!e.reason);
 });
+
+test('explicit login wait resumes the same preflight and still verifies shop identity',async()=>{
+ let loggedIn=false,waits=0,reads=0;
+ const browser={
+  async waitForLogin(){waits++;loggedIn=true;},
+  async evaluate(fn){
+   if(fn.name==='readPageGuard')return {url:sourceUrl,text:'SYNTHETIC_ONLY',login:!loggedIn,challenge:false};
+   assert.equal(fn,readStorefrontState);reads++;return ready;
+  }
+ };
+ assert.deepEqual(await waitForStorefront(browser,{...options,loginWait:true}),ready);
+ assert.equal(waits,1);assert.equal(reads,1);
+ await waitForStorefront(browser,{...options,loginWait:true,requireSelected:true});
+ assert.equal(waits,1,'an authenticated page does not wait a second time');
+});
+
+test('login completion does not permit a different shop',async()=>{
+ let loggedIn=false;
+ const browser={async waitForLogin(){loggedIn=true;},async evaluate(fn){
+  if(fn.name==='readPageGuard')return {url:sourceUrl,text:'SYNTHETIC_ONLY',login:!loggedIn,challenge:false};
+  return {...ready,url:sourceUrl.replace('123','456')};
+ }};
+ await assert.rejects(waitForStorefront(browser,{...options,loginWait:true}),e=>e.reason==='identity_mismatch');
+});
+
+test('cancelling while scanning login never continues to read product cards',async()=>{
+ let stopped=false,reads=0;
+ const browser={async waitForLogin(){stopped=true;},async evaluate(fn){
+  if(fn.name==='readPageGuard')return {url:sourceUrl,text:'SYNTHETIC_ONLY',login:true,challenge:false};
+  reads++;return ready;
+ }};
+ await assert.rejects(waitForStorefront(browser,{...options,loginWait:true,cancelled:async()=>stopped}),e=>e.status==='cancelled');
+ assert.equal(reads,0);
+});
+
+test('login wait never consumes a verification challenge or a transport failure',async()=>{
+ const browser=browserFor([ready],{login:true,challenge:true});
+ browser.waitForLogin=async()=>assert.fail('a challenge is not a login wait');
+ await assert.rejects(waitForStorefront(browser,{...options,loginWait:true}),e=>e.reason==='access_restricted');
+});

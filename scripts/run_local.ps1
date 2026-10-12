@@ -5,9 +5,9 @@ Run the local PDD CLI with a verified Python 3.10+ interpreter.
 .EXAMPLE
 .\scripts\run_local.ps1
 .EXAMPLE
-.\scripts\run_local.ps1 summary --run-id <run_id>
+.\scripts\run_local.ps1 summary --run-id run_716c293ebb562ba0e0a2a542
 .EXAMPLE
-.\scripts\run_local.ps1 -ProjectRoot 'C:\Projects\PDDCompetitorAgent' --data-dir data validate
+.\scripts\run_local.ps1 -ProjectRoot 'D:\LinXiaoRun\PDDCompetitorAgent' --data-dir data validate
 .NOTES
 PDD_PYTHON, if set, must name one Python executable (not a command with arguments).
 It is an explicit override: an invalid override fails instead of silently selecting

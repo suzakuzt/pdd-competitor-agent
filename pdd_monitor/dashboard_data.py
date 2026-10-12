@@ -8,6 +8,8 @@ Only verified, already-stored raster BLOBs become data URLs; no network access.
 from __future__ import annotations
 
 from .sales_metrics import SALES_METRIC_LABELS, same_sales_metric
+from .interest_metrics import interest_fields
+from .snapshot_json import loads_identity_bytes
 
 import argparse
 import base64
@@ -45,7 +47,7 @@ ORDER BY r.observed_to_epoch DESC, r.observed_from_epoch DESC, r.run_id DESC"""
 GROUPS_SQL = "SELECT * FROM candidate_groups ORDER BY run_id, first_view_order, group_id"
 MEMBERS_SQL = "SELECT group_id, observation_id, run_id, is_trigger FROM group_members ORDER BY group_id, observation_id"
 ASSETS_SQL = "SELECT sha256, mime, byte_count, data, created_at FROM images.assets ORDER BY sha256"
-LINKS_SQL = "SELECT observation_id, run_id, asset_sha256, source_url, manifest_json FROM images.source_links ORDER BY observation_id"
+LINKS_SQL = "SELECT observation_id, run_id, asset_sha256, source_url, manifest_json, created_at FROM images.source_links ORDER BY observation_id"
 LABELS = ("已拼", "已抢", "总售", "已售", "售出")
 IDENTITY_KEYS = ("id", "legacyPresentationTitle", "buildStatus")
 LIMITATIONS = [
@@ -63,6 +65,20 @@ LIMITATIONS = [
 
 def _utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _image_available_at(link, asset):
+    """Both the verified content and this original-card binding must exist."""
+    values = []
+    for evidence in (link, asset):
+        try:
+            value = datetime.fromisoformat(evidence['created_at'].replace('Z', '+00:00'))
+            if value.tzinfo is None:
+                return None
+            values.append(value)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return None
+    return max(values).astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
 
 
 def _hash(path):
@@ -133,11 +149,7 @@ before the one atomic publication, avoiding a full JSON write/read round trip.
         raise ValueError("Dashboard output must be outside source data and sources directories")
     identity = {}
     if preserve_existing_identity and output.exists():
-        existing = json.loads(output.read_text(encoding="utf-8-sig"))
-        if not isinstance(existing, dict):
-            raise ValueError("Existing dashboard snapshot must be a JSON object")
-        identity = {key: existing[key] for key in IDENTITY_KEYS if key in existing}
-        del existing
+        identity = loads_identity_bytes(output.read_bytes(), IDENTITY_KEYS)
     connection = _connect_readonly(data_dir)
     database_paths = {name: data_dir / name for name in ("monitor.sqlite3", "images.sqlite3")}
     try:
@@ -173,6 +185,7 @@ before the one atomic publication, avoiding a full JSON write/read round trip.
         for row in observations:
             raw = json.loads(row["row_json"])
             row["original"] = raw
+            row.update(interest_fields(raw))
             row["observed_at_precision"] = raw.get("observedAtPrecision") or ("legacy_unspecified" if row["observed_at"] else "unknown")
             row["stored_eligible_gt10"] = bool(row["eligible_gt10"])
             row["reference_selection"] = _reference_selection(row)
@@ -184,6 +197,7 @@ before the one atomic publication, avoiding a full JSON write/read round trip.
             saved = bool(sha and sha in assets_by_sha and link and link["run_id"] == row["run_id"]
                          and link["asset_sha256"] == sha and link["source_url"] == row["image_url"] and row["image_status"] == "saved")
             row["image_content_status"] = "verified_local" if saved else ("unavailable_or_invalid" if sha else "not_saved")
+            row['image_available_at'] = _image_available_at(link, assets_by_sha[sha]) if saved else None
             row.update(image_content_kind=None, image_content_mime=None, image_acquisition_url=None, image_variant_provenance=None,
                        image_original_bytes_verified=False)
             if saved:
@@ -246,15 +260,17 @@ before the one atomic publication, avoiding a full JSON write/read round trip.
         "observations": {
             "rows": observations, "payloadColumns": ["row_json", "identity_evidence", "detail_note_json"],
             "methods": [{"language": "python", "code": "Preserve every SQL row. Decode row_json as original. observed_at_precision = original.get('observedAtPrecision') or ('legacy_unspecified' if observed_at else 'unknown'). Classify reference_selection per exactness/zero/positive; reference_group distinguishes yipin_gt10, yipin_eq10, yipin_1to9 and other_positive. Do not group cards or sum sales."}],
-            "source": _source("逐轮独立商品卡片观察", OBSERVATIONS_SQL + ";\n" + LINKS_SQL, ["observations", "image_tasks", "images.source_links"], query_finished_at, files, [
+            "source": _source("逐轮独立商品卡片观察", OBSERVATIONS_SQL + ";\n" + LINKS_SQL + ";\n" + ASSETS_SQL, ["observations", "image_tasks", "images.source_links", "images.assets"], query_finished_at, files + [str(Path(__file__).with_name('interest_metrics.py').resolve())], [
                 _definition("观察卡片", "一轮内每张原始卡片对应一条 observation；历史轮次可能重复看到同商品，不能累加为唯一商品数。", ["observations"]),
                 _definition("主清单达标", "单张卡片 sales_label为已拼/已抢、sales_unit=件、sales_precision=exact_display 且 sales_value>10；等于10、模糊或缺失均不达标。", ["observations"], variable="eligible_gt10"),
                 _definition("精确正数参考", "sales_precision=exact_display、sales_value>0 且标签为已拼/已抢/总售/已售/售出之一的独立卡片；各标签和单位分别展示，不能相加为已拼销量。", ["observations"]),
                 _definition("临界观察", "单卡精确已拼=10件，只作临界参考，不进入 >10 主清单。", ["observations"]),
                 _definition("未知展示", "缺失或 non_exact_or_unparsed 的销量不视为零，不纳入精确正数；原始卡片仍保留供检查。", ["observations"]),
                 _definition("销量原文与未知", "sales_raw 原文独立保存。已拼/已抢原文与原标签保留并按同一指标展示；总售、已售、售出与单位分别保留；缺失仍为 null，未自动补零。", ["observations"]),
+                _definition("想拼关注人数", "只从本卡wantPinRaw、displayTipRaw或独立原文标签行读取明确想拼人数；保留want_pin_raw。精确人数为want_pin_value，模糊、冲突和缺失保持未知，不用标题、店铺总数或已拼/已抢销量代替，也不视为订单。", ["observations"], variable="want_pin_value"),
                 _definition("展示价", "price_raw 是原卡片展示价，不表示已核实同规格到手价。", ["observations"]),
                 _definition("商品图片来源", "image_url保留原卡URL。image_content_kind区分original_url_content和store_search_variant；后者为店内搜索同文件图片，image_acquisition_url为实际获取URL，image_variant_provenance保留来源证明。verified_local仅表示附带图片BLOB校验通过，不表示变体等于原URL字节。", ["observations", "image_tasks", "images.source_links", "images.assets"]),
+                _definition("图片可用时间", "已核验原卡图片的image_available_at为同卡source_links.created_at与assets.created_at较晚者；二者均须有明确时区，缺证据保持未知，后补图不倒流到早期预测。", ["images.source_links", "images.assets"]),
             ], "one raw card per run; observation_id", windows),
         },
         "runs": {
@@ -394,6 +410,8 @@ before the one atomic publication, avoiding a full JSON write/read round trip.
     queries.update(build_warehouse_queries(queries))
     from .trend_dashboard import build_trend_queries
     queries.update(build_trend_queries(queries, data_dir.resolve().parent))
+    from .market_research import build_research_queries
+    queries.update(build_research_queries(data_dir.resolve().parent))
     snapshot = {
         "surface": "dashboard", "title": "拼多多多店竞品分析", "generatedAt": _utc_now(), "status": "reviewed",
         "filters": [{"id": "run_id", "label": "观察轮次", "field": "run_id", "defaultValue": default["run_id"]}],

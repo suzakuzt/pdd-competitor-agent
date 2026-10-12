@@ -1,3 +1,5 @@
+import {duplicateModel,duplicateNotice,newDuplicateResponse} from './shop-duplicate-test-loader.mjs';
+import * as businessPresentation from '../src/content/dashboard/business-presentation.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -21,9 +23,9 @@ const message=nodes=>nodes.find(node=>String(node.props?.className||'').startsWi
 
 // The actual component and actual intake JSON/receipt helpers run here. Only React,
 // scheduling, navigation and fetch are simulated; no request can leave this process.
-function harness(){
+function harness(mode='intake'){
  let cursor=0,timerId=0,now=Date.UTC(2026,9,7,2),props;
- const states=[],effects=[],timers=new Map(),requests=[],navigations=[];
+ const states=[],effects=[],timers=new Map(),requests=[],checkRequests=[],navigations=[];
  props={open:true,onClose:()=>{props={...props,open:false};}};
  const react={
   useState(initial){const index=cursor++;if(!(index in states))states[index]=typeof initial==='function'?initial():initial;return [states[index],value=>states[index]=typeof value==='function'?value(states[index]):value];},
@@ -34,30 +36,33 @@ function harness(){
  const schedule=(fn,ms,kind)=>{const id=++timerId;timers.set(id,{fn,ms,kind});return id;};
  class Clock extends Date{static now(){return now;}}
  const context={exports:{},module:{exports:{}},
-  require:id=>id==='react'?{__esModule:true,default:react,...react}:id==='react/jsx-runtime'?{jsx,jsxs:jsx}:
+  require:id=>id.endsWith('shop-duplicate-model.js')?duplicateModel:id.endsWith('ShopDuplicateNotice.jsx')?duplicateNotice:id.endsWith('business-presentation.js')?businessPresentation:id==='react'?{__esModule:true,default:react,...react}:id==='react/jsx-runtime'?{jsx,jsxs:jsx}:
    id.endsWith('shop-intake-model.js')?intakeModel:id==='../../data-app-public.jsx'?{Dialog:'Dialog',DataComponent:'DataComponent',SourceSidebar:'SourceSidebar'}:{},
-  fetch:(url,options={})=>new Promise((resolve,reject)=>{
-   assert.match(url,/^\/__pdd_competitor_(?:add|status\?job_id=)/);
+  fetch:(url,options={})=>{
+   if(url==='/__pdd_shop_duplicate_check'){checkRequests.push({url,options});return Promise.resolve(response(newDuplicateResponse()));}
+   return new Promise((resolve,reject)=>{
+   assert.match(url,/^\/__pdd_competitor_(?:add|tracking|status\?job_id=)/);
    requests.push({url,options,resolve,reject});
    options.signal?.addEventListener('abort',()=>{const error=new Error('synthetic abort');error.name='AbortError';reject(error);},{once:true});
-  }),
+  });},
   setTimeout:(fn,ms)=>schedule(fn,ms,'timeout'),clearTimeout:id=>timers.delete(id),
   setInterval:(fn,ms)=>schedule(fn,ms,'interval'),clearInterval:id=>timers.delete(id),
   window:{location:{href:'http://localhost:8878/?pdd_shop=shop-other&pdd_target=target-old&pdd_view=warehouse#catalogue',assign:value=>navigations.push(value)}},
-  AbortController,encodeURIComponent,Date:Clock,Number,Boolean,Array,Object,Set,Math
+  URL,AbortController,encodeURIComponent,Date:Clock,Number,Boolean,Array,Object,Set,Math
  };
  context.module.exports=context.exports;
  vm.runInNewContext(compiled,context,{filename:'ShopIntake.jsx'});
  const collect=(node,nodes)=>{
   if(Array.isArray(node))return node.forEach(item=>collect(item,nodes));
   if(!node||typeof node!=='object')return;
+  if(typeof node.type==='function')return collect(node.type(node.props),nodes);
   nodes.push(node);
   if(node.type!=='Dialog'||node.props.open)collect(node.props?.children,nodes);
  };
  const flush=()=>new Promise(resolve=>setImmediate(resolve));
- const render=()=>{cursor=0;const nodes=[];collect(context.exports.ShopIntake(props),nodes);effects.splice(0).forEach(effect=>effect());return nodes;};
- return {requests,navigations,timers,render,flush,
-  async respond(index,data,status=200){assert.ok(requests[index],`request ${index} exists`);requests[index].resolve(response(data,status));await flush();},
+ const render=()=>{cursor=0;const nodes=[];collect(mode==='tracking'?context.exports.ShopTrackingControl({target:{target_id:targetId,shop_id:'shop_'+'3'.repeat(24),tracking_status:'unconfigured',tracking_revision:0,status:'observed',identity_status:'verified',can_configure_tracking:true}}):context.exports.ShopIntake(props),nodes);effects.splice(0).forEach(effect=>effect());return nodes;};
+ return {requests,checkRequests,navigations,timers,render,flush,
+  async respond(index,data,status=200){await flush();assert.ok(requests[index],`request ${index} exists`);requests[index].resolve(response(data,status));await flush();},
   fill(){const nodes=render();nodes.find(node=>node.type==='textarea').props.onChange({target:{value:' https://example.invalid/SYNTHETIC-STORE '}});nodes.find(node=>node.type==='input').props.onChange({target:{value:' SYNTHETIC 新店 '}});render();},
   submit(){const form=render().find(node=>node.type==='form');assert.ok(form);let prevented=false;form.props.onSubmit({preventDefault(){prevented=true;}});assert.equal(prevented,true);},
   poll(){const entry=[...timers].find(([,timer])=>timer.kind==='timeout'&&timer.ms===1200);assert.ok(entry,'a real poll callback was scheduled');timers.delete(entry[0]);entry[1].fn();},
@@ -86,10 +91,49 @@ function assertTargetNavigation(h){
  assert.doesNotMatch(h.navigations[0],/shop-other|target-old/);
 }
 
-test('202 immediately shows saved receipt while running, then exact target refresh follows validated completion',async()=>{
+test('asynchronous registration keeps polling the same waiting request without claiming it is saved',async()=>{
  const h=harness();
  try{
   h.fill();h.submit();
+  await h.respond(0,{status:'queued',job_id:jobId,message:'已排队，等待前一家保存与校验完成。'},202);
+  let nodes=h.render();
+  assert.match(text(message(nodes)),/已排队/);
+  assert.equal(nodes.some(node=>node.props?.className==='pdd-intake-saved'),false);
+  assert.equal(h.navigations.length,0);
+  await h.respond(1,{status:'waiting_maintenance',job_id:jobId,message:'前一家仍在保存，请等待。'});
+  nodes=h.render();assert.match(text(message(nodes)),/前一家仍在保存/);
+  assert.equal(h.navigations.length,0);
+  h.tick(181000);h.poll();
+  await h.respond(2,{status:'queued',job_id:jobId,message:'仍在排队。'});
+  nodes=h.render();assert.doesNotMatch(text(message(nodes)),/超时|失败/);
+  assert.equal(h.navigations.length,0);
+  h.poll();await h.respond(3,{status:'succeeded',job_id:jobId,receipt:receipt({dashboard_built:true})});
+  h.render();assertTargetNavigation(h);assertOnlyRegistration(h);
+ }finally{h.dispose();await h.flush();}
+});
+
+test('tracking settings wait for the same asynchronous task without claiming a queued change is saved',async()=>{
+ const h=harness('tracking');
+ try{
+  button(h.render(),'开启跟踪').props.onClick();
+  await h.respond(0,{status:'queued',job_id:jobId,message:'设置已排队，等待前一家保存。',receipt:{target_id:targetId,dashboard_built:false}},202);
+  assert.match(text(message(h.render())),/已排队/);assert.equal(h.navigations.length,0);
+  await h.respond(1,{status:'queued',job_id:jobId,stage:'waiting_maintenance',message:'原采集仍需复核，设置请求保留。'});
+  h.tick(181000);h.poll();
+  await h.respond(2,{status:'queued',job_id:jobId,message:'继续等待保存。'});
+  assert.match(text(message(h.render())),/继续等待/);assert.doesNotMatch(text(message(h.render())),/已保存|超时|失败/);
+  h.poll();await h.respond(3,{status:'succeeded',job_id:jobId,receipt:{operation:'tracking',setting_status:'saved',target_id:targetId,shop_id:'shop_'+'3'.repeat(24),tracking_status:'enabled',tracking_revision:1,dashboard_built:true,website_collection_performed:false,baseline_changed:false,history_deleted:false,tracking_connection_status:'connection_pending'}});
+  assert.equal(h.navigations.length,1);
+  assert.equal(h.requests.filter(request=>request.options.method==='POST').length,1);
+  assert.equal(h.requests[0].url,'/__pdd_competitor_tracking');
+  assert.deepEqual(JSON.parse(h.requests[0].options.body),{target_id:targetId,status:'enabled',expected_revision:0});
+ }finally{h.dispose();await h.flush();}
+});
+
+test('202 immediately shows saved receipt while running, then exact target refresh follows validated completion',async()=>{
+ const h=harness();
+ try{
+  h.fill();h.submit();await h.flush();
   assert.equal(h.requests.length,1);
   assert.match(text(message(h.render())),/正在保存店铺链接/);
   await h.respond(0,{status:'running',job_id:jobId,receipt:receipt()},202);

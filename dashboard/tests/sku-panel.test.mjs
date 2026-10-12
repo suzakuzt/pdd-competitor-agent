@@ -1,3 +1,4 @@
+import * as requestModel from '../src/content/dashboard/collection-request.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -18,13 +19,30 @@ const text=n=>typeof n==='string'||typeof n==='number'?String(n):Array.isArray(n
 function harness(patch={},options={}){
  const data={browser_mode:'local_chrome',jobs:[],sku:null,...patch};let cursor=0;const states=[],requests=[];
  const url='/__pdd_collection_status?shop_id=synthetic&observation_id=12';
- const react={useState(initial){const i=cursor++;if(!(i in states))states[i]=i===0?(options.loading?null:{url:options.url||url,value:data}):i===1?options.error||'':initial;return [states[i],v=>states[i]=typeof v==='function'?v(states[i]):v];},useRef(initial){const i=cursor++;return states[i]??(states[i]={current:initial});},useEffect(){}};
+ const react={useState(initial){const i=cursor++;if(!(i in states))states[i]=i===0?(options.loading?null:{url:options.url||url,value:data}):i===1?options.error||'':i===3?!options.loading&&!options.error:initial;return [states[i],v=>states[i]=typeof v==='function'?v(states[i]):v];},useRef(initial){const i=cursor++;return states[i]??(states[i]={current:initial?.url?{...initial,fresh:!options.loading&&!options.error}:initial});},useEffect(){}};
  const jsx=(type,props,key)=>({type,props,key});
- const context={exports:{},module:{exports:{}},require:id=>id==='react'?{__esModule:true,default:react,...react}:id==='react/jsx-runtime'?{jsx,jsxs:jsx}:id==='../../data-app-public.jsx'?{Dialog:'Dialog'}:id.endsWith('ZoomableImage.jsx')?{ZoomableImage:'ZoomableImage'}:id.endsWith('collection-progress.js')?progressModel:id.endsWith('sku-model.js')?model:id.endsWith('product-display-name.js')?names:id.endsWith('data-time.js')?time:{},fetch:async(url,requestOptions)=>{requests.push({url,options:requestOptions});return {ok:true,json:async()=>requestOptions?.method==='POST'?{job:{id:'synthetic-job',kind:'sku',shop_id:'synthetic',observation_id:12,status:'queued'}}:data};},encodeURIComponent,Date,Number,Math,AbortController};
+ const context={exports:{},module:{exports:{}},require:id=>id.endsWith('collection-request.js')?requestModel:id==='react'?{__esModule:true,default:react,...react}:id==='react/jsx-runtime'?{jsx,jsxs:jsx}:id==='../../data-app-public.jsx'?{Dialog:'Dialog'}:id.endsWith('ZoomableImage.jsx')?{ZoomableImage:'ZoomableImage'}:id.endsWith('collection-progress.js')?progressModel:id.endsWith('sku-model.js')?model:id.endsWith('product-display-name.js')?names:id.endsWith('data-time.js')?time:{},fetch:async(url,requestOptions)=>{requests.push({url,options:requestOptions});return {ok:true,json:async()=>requestOptions?.method==='POST'?{job:{id:'synthetic-job',kind:'sku',shop_id:'synthetic',observation_id:12,status:'queued'}}:data};},encodeURIComponent,Date,Number,Math,AbortController};
  context.module.exports=context.exports;vm.runInNewContext(compiler.transform(source,{commonjs:true}),context);
  function collect(node,nodes){if(Array.isArray(node))return node.forEach(n=>collect(n,nodes));if(!node||typeof node!=='object')return;if(typeof node.type==='function')return collect(node.type(node.props),nodes);nodes.push(node);collect(node.props?.children,nodes);}
  return {requests,api:context.exports,render(){cursor=0;const nodes=[];collect(context.exports.SkuPanel({row:options.row||row,shopId:'synthetic'}),nodes);return nodes;}};
 }
+test('single SKU waits for login with recorded time, disabled start and exact-job cancellation',async()=>{
+ const job={id:'same-sku-login-job',kind:'sku',shop_id:'synthetic',observation_id:12,status:'running',progress:{stage:'waiting_login',login_wait_seconds:80,login_timeout_seconds:600,variants:4,total:4}};
+ const h=harness({jobs:[job]}),nodes=h.render();
+ const start=nodes.find(n=>n.type==='button');assert.equal(text(start),'等待登录…');assert.equal(start.props.disabled,true);
+ assert.match(text(nodes),/等待已用 1分20秒/);assert.match(text(nodes),/自动继续原任务、采集原店铺/);assert.doesNotMatch(text(nodes),/100%|SKU 采集中|完整采集/);
+ await nodes.find(n=>n.type==='button'&&text(n)==='取消采集').props.onClick();
+ const posts=h.requests.filter(r=>r.options?.method==='POST');assert.equal(posts.length,1);assert.equal(posts[0].url,'/__pdd_collection_cancel');assert.deepEqual(JSON.parse(posts[0].options.body),{shop_id:'synthetic',id:'same-sku-login-job'});
+});
+
+test('single SKU login terminal states cannot retain an automatic-resume message',()=>{
+ for(const reason of ['login_wait_timeout','login_required']){
+  const job={id:'ended-sku-login-job',kind:'sku',shop_id:'synthetic',observation_id:12,status:'needs_login',reason,message:'等待扫码登录，登录成功后将自动继续采集',progress:{stage:'waiting_login'}};
+  const nodes=harness({jobs:[job]}).render();assert.match(text(nodes),/不会自动继续/);assert.doesNotMatch(text(nodes),/登录成功后将自动继续|等待登录…/);assert.equal(nodes.find(n=>n.type==='button').props.disabled,false);
+  if(reason==='login_wait_timeout')assert.match(text(nodes),/超时.*已停止重试/);else assert.match(text(nodes),/本次任务已结束/);
+ }
+});
+
 test('SKU uses an accessible expanded shared dialog and only mounts reads when opened',()=>{
  const h=harness();assert.equal(h.api.SkuDialog({row:null,shopId:'synthetic'}).props.children,null);
  const dialog=h.api.SkuDialog({row,shopId:'synthetic'});assert.equal(dialog.type,'Dialog');assert.equal(dialog.props.open,true);assert.equal(dialog.props.expanded,true);

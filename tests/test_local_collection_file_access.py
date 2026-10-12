@@ -185,6 +185,7 @@ class WorkerDiagnosticTests(unittest.TestCase):
     def test_external_and_private_paths_are_omitted_from_errors(self):
         with TemporaryDirectory() as name:
             project = Path(name) / 'project'
+            project.mkdir()
             for filename in (Path(name) / 'outside/private.json',
                              project / 'state/capture_jobs/owner.private.json',
                              project / 'state/SYNTHETIC_TOKEN.json'):

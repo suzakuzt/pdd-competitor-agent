@@ -18,9 +18,12 @@ def _record(path):
 
 
 def _scope(job):
-    if (not re.fullmatch(r'collect_[0-9a-f]{32}', str(job.get('id', '')))
+    job_id = str(job.get('id', ''))
+    observation_id = job.get('observation_id')
+    if (not re.fullmatch(r'collect_[0-9a-f]{32}(?:_o[1-9]\d*)?', job_id)
             or not re.fullmatch(r'shop_[0-9a-f]{24}', str(job.get('shop_id', '')))
-            or type(job.get('observation_id')) is not int or job['observation_id'] < 1):
+            or type(observation_id) is not int or observation_id < 1
+            or ('_o' in job_id and job_id.rsplit('_o', 1)[1] != str(observation_id))):
         raise ValueError('Invalid single-SKU protection scope')
     return {key: job[key] for key in ('id', 'shop_id', 'observation_id')}
 

@@ -19,7 +19,7 @@ const {loadPrebuiltCompiler}=await import(pathToFileURL(path.join(plugin,'script
 const compiler=await loadPrebuiltCompiler();
 const guard=await import(pathToFileURL(path.join(plugin,'templates/data-app/base/src/source-provenance.js')));
 const source=fs.readFileSync(path.join(project,'dashboard/src/content/dashboard/WarehouseContent.jsx'),'utf8');
-const query=rows=>({rows,source:{label:'SYNTHETIC ONLY',tables:['synthetic']},methods:[]});
+const query=rows=>({rows:rows.map(row=>Object.hasOwn(row,'previous_status')?row:{...row,...Object.fromEntries(Object.entries(row).filter(([key])=>key.startsWith('yesterday_')).map(([key,value])=>[key.replace('yesterday_','previous_'),value]))}),source:{label:'SYNTHETIC ONLY',tables:['synthetic']},methods:[]});
 const dates=['2026-10-04','2026-10-05','2026-10-06'];
 const records=dates.map((date,i)=>({shop_id:'A',track_id:'same_id',goods_id:'123',identity_basis:'verified_goods_id',date,observed_at:`${date}T00:59:08Z`,observation_id:i+1,title:'合成跟踪商品',run_id:`a${i}`,monitor_origin:'reference_stock',monitor_first_date:'2020-01-01',price_raw:'券后¥4',sales_raw:`已拼${25+i*10}件`,sales_label:'已拼',sales_unit:'件',sales_precision:'exact_display',sales_value:25+i*10}));
 const extra=[{value:24,category:'yipin_gt10'},{value:10,category:'yipin_1to10'},{value:0,category:'yipin_zero'},{value:null,category:'other_label'},{value:null,category:'unknown'}].map((v,i)=>({...records[1],observation_id:i+10,track_id:`weak${i}`,goods_id:null,identity_basis:'independent_card',title:`合成分类商品${i}`,sales_value:v.value,sales_label:v.category==='other_label'?'已售':'已拼',sales_raw:v.value===null?'未显示':`已拼${v.value}件`,category:v.category}));
@@ -42,7 +42,7 @@ function harness(overrides={},shopId='A'){
  const react={useMemo:fn=>fn(),useState(initial){const i=cursor++;if(!(i in states))states[i]=typeof initial==='function'?initial():initial;return [states[i],value=>states[i]=typeof value==='function'?value(states[i]):value];}};
  const shared=new Proxy({useDataApp:()=>({queries:scopedQueries})},{get:(obj,key)=>obj[key]??key});
  const jsx=(type,props)=>({type,props});
- const context={exports:{},module:{exports:{}},require:id=>id.endsWith('verified-image.js')?verifiedImages:id.endsWith('sku-model.js')?skuModel:id.endsWith('CollectionControls.jsx')?{SkuDialog:'SkuDialog'}:id.endsWith('occasion-model.js')?occasionModel:id.endsWith('OccasionProducts.jsx')?{OccasionProducts:'OccasionProducts'}:id.endsWith('data-time.js')?dataTime:id.endsWith('product-display-name.js')?displayNames:id==='react'?{__esModule:true,default:react,...react}:id==='react/jsx-runtime'?{jsx,jsxs:jsx}:id==='../../data-app-public.jsx'?shared:id.endsWith('warehouse-model.js')?model:id.endsWith('warehouse-focus-model.js')?focusModel:id.endsWith('warehouse-tracking-model.js')?trackingModel:id.endsWith('warehouse-display-history-model.js')?displayModel:id.endsWith('pdd-model.js')?{beijing:value=>value||'未知'}:id.endsWith('ZoomableImage.jsx')?{ZoomableImage:'ZoomableImage'}:{},Map,Set,Date,Math,JSON,Number,String,Boolean,Object,Array};
+ const context={exports:{},module:{exports:{}},require:id=>id.endsWith('verified-image.js')?verifiedImages:id.endsWith('sku-model.js')?skuModel:id.endsWith('CollectionControls.jsx')?{SkuDialog:'SkuDialog'}:id.endsWith('occasion-model.js')?occasionModel:id.endsWith('OccasionProducts.jsx')?{OccasionProducts:'OccasionProducts'}:id.endsWith('NewProductClues.jsx')?{NewProductClues:'NewProductClues'}:id.endsWith('data-time.js')?dataTime:id.endsWith('product-display-name.js')?displayNames:id==='react'?{__esModule:true,default:react,...react}:id==='react/jsx-runtime'?{jsx,jsxs:jsx}:id==='../../data-app-public.jsx'?shared:id.endsWith('warehouse-model.js')?model:id.endsWith('warehouse-focus-model.js')?focusModel:id.endsWith('warehouse-tracking-model.js')?trackingModel:id.endsWith('warehouse-display-history-model.js')?displayModel:id.endsWith('pdd-model.js')?{beijing:value=>value||'未知'}:id.endsWith('ZoomableImage.jsx')?{ZoomableImage:'ZoomableImage'}:{},Map,Set,Date,Math,JSON,Number,String,Boolean,Object,Array};
  context.module.exports=context.exports;vm.runInNewContext(compiler.transform(source,{commonjs:true}),context);
  const collect=(node,nodes)=>{if(Array.isArray(node))return node.forEach(n=>collect(n,nodes));if(!node||typeof node!=='object')return;nodes.push(node);for(const field of ['children','filters','headerControls'])collect(node.props?.[field],nodes);};
  return {render(){cursor=0;const nodes=[];collect(context.exports.WarehouseContent({shopId}),nodes);return nodes;}};
@@ -53,7 +53,7 @@ test('UI and CSS compile with canonical compiler',()=>{
 
 test('SKU button opens only the exact positive-sales card and closing preserves the sorted table',()=>{
  const h=harness();let nodes=h.render();const buttons=nodes.filter(n=>n.props?.className==='warehouse-sku-button');assert.equal(buttons.length,3);
- nodes.find(n=>n.props?.['aria-label']==='涨幅：点击按降序排序').props.onClick();nodes=h.render();
+ nodes.find(n=>n.props?.['aria-label']==='区间涨幅：点击按降序排序').props.onClick();nodes=h.render();
  const before=Array.from(nodes.find(n=>n.props?.id==='warehouse-cards').props.displayRows,r=>r.observation_id);
  nodes.find(n=>n.props?.className==='warehouse-sku-button').props.onClick();nodes=h.render();const modal=nodes.find(n=>n.type==='SkuDialog');assert.equal(modal.props.shopId,'A');assert.equal(modal.props.row.observation_id,before[0]);assert.ok(nodes.some(n=>n.props?.id==='warehouse-cards'));
  modal.props.onClose();nodes=h.render();assert.equal(nodes.find(n=>n.type==='SkuDialog').props.row,null);assert.deepEqual(Array.from(nodes.find(n=>n.props?.id==='warehouse-cards').props.displayRows,r=>r.observation_id),before);
@@ -197,17 +197,17 @@ test('module date switch receives only its effective dated catalogue and source 
 
 test('increase and growth headers toggle numeric ordering, accessible state and source scope',()=>{
  const h=harness();let nodes=h.render();
- const header=(all,label)=>all.find(n=>n.type==='button'&&n.props?.className==='warehouse-sort-button'&&text(n).startsWith(label));
- assert.deepEqual(nodes.filter(n=>n.type==='th'&&n.props?.['aria-sort']).map(n=>n.props['aria-sort']),['none','none']);
+ const header=(all,label)=>all.find(n=>n.type==='button'&&n.props?.className==='warehouse-sort-button'&&text(n).startsWith(label==='增加'?'区间增加':label==='涨幅'?'区间涨幅':label));
+ assert.deepEqual(nodes.filter(n=>n.type==='th'&&n.props?.['aria-sort']).map(n=>n.props['aria-sort']),['none','none','none']);
  header(nodes,'增加').props.onClick();nodes=h.render();
  let cards=nodes.find(n=>n.props?.id==='warehouse-cards');assert.deepEqual(Array.from(cards.props.displayRows,r=>r.observation_id),[10,2,11,12,13,14]);
- assert.equal(nodes.find(n=>n.type==='th'&&text(n).startsWith('增加')).props['aria-sort'],'descending');
+ assert.equal(nodes.find(n=>n.type==='th'&&text(n).startsWith('区间增加')).props['aria-sort'],'descending');
  assert.equal(cards.props.scopeFilters.find(f=>f.field==='sort').value,'增加降序；无可比数据置后');assert.match(text(nodes.find(n=>n.props?.className==='pdd-pagination')),/按增加降序/);
  cards.props.onOpen('source',cards.props);header(h.render(),'增加').props.onClick();nodes=h.render();cards=nodes.find(n=>n.props?.id==='warehouse-cards');
  assert.deepEqual(Array.from(cards.props.displayRows,r=>r.observation_id),[2,10,11,12,13,14]);assert.equal(nodes.some(n=>n.type==='SourceSidebar'),false);
- assert.equal(nodes.find(n=>n.type==='th'&&text(n).startsWith('增加')).props['aria-sort'],'ascending');
+ assert.equal(nodes.find(n=>n.type==='th'&&text(n).startsWith('区间增加')).props['aria-sort'],'ascending');
  header(nodes,'涨幅').props.onClick();nodes=h.render();
- assert.equal(nodes.find(n=>n.type==='th'&&text(n).startsWith('涨幅')).props['aria-sort'],'descending');assert.equal(nodes.find(n=>n.type==='th'&&text(n).startsWith('增加')).props['aria-sort'],'none');
+ assert.equal(nodes.find(n=>n.type==='th'&&text(n).startsWith('区间涨幅')).props['aria-sort'],'descending');assert.equal(nodes.find(n=>n.type==='th'&&text(n).startsWith('区间增加')).props['aria-sort'],'none');
  guard.reviewedNarrativeQueries(nodes.find(n=>n.props?.id==='warehouse-cards').props,queries);
 });
 
@@ -216,22 +216,22 @@ test('sort covers all filtered cards before pagination and survives chart return
  const h=harness({warehouse_focus_items:query(many),warehouse_records:query(many),warehouse_watch_records:query(many)});let nodes=h.render();
  nodes.find(n=>n.type==='input').props.onChange({target:{value:'排序'}});nodes=h.render();
  nodes.find(n=>n.type==='button'&&text(n)==='下一页').props.onClick();nodes=h.render();assert.match(text(nodes.find(n=>n.props?.className==='pdd-pagination')),/2 \/ 2/);
- nodes.find(n=>n.props?.className==='warehouse-sort-button'&&text(n).startsWith('增加')).props.onClick();nodes=h.render();
+ nodes.find(n=>n.props?.className==='warehouse-sort-button'&&text(n).startsWith('区间增加')).props.onClick();nodes=h.render();
  assert.match(text(nodes.find(n=>n.props?.className==='pdd-pagination')),/1 \/ 2/);assert.equal(nodes.find(n=>n.props?.className==='warehouse-title').props.children,'排序商品 39');
  assert.equal(nodes.filter(n=>n.props?.className==='warehouse-chart-button').length,25);
  nodes.find(n=>n.type==='button'&&text(n)==='下一页').props.onClick();nodes=h.render();const firstTitle=nodes.find(n=>n.props?.className==='warehouse-title').props.children;assert.equal(firstTitle,'排序商品 14');
  nodes.find(n=>n.props?.className==='warehouse-chart-button').props.onClick();nodes=h.render();nodes.find(n=>n.props?.className==='warehouse-back-button').props.onClick();nodes=h.render();
  assert.equal(nodes.find(n=>n.type==='input').props.value,'排序');assert.equal(nodes.find(n=>n.props?.className==='warehouse-title').props.children,firstTitle);
- assert.match(text(nodes.find(n=>n.props?.className==='pdd-pagination')),/按增加降序.*2 \/ 2/);assert.equal(nodes.find(n=>n.type==='th'&&text(n).startsWith('增加')).props['aria-sort'],'descending');
+ assert.match(text(nodes.find(n=>n.props?.className==='pdd-pagination')),/按增加降序.*2 \/ 2/);assert.equal(nodes.find(n=>n.type==='th'&&text(n).startsWith('区间增加')).props['aria-sort'],'descending');
 });
 
 test('changing comparison uses that days numeric values and preserves selected sort',()=>{
  const rows=focused.slice(0,2).map((row,i)=>({...row,day_before_yesterday_status:'comparable',day_before_yesterday_delta:i?2:20,day_before_yesterday_growth_rate:i?.02:.2}));
- const h=harness({warehouse_focus_items:query(rows)});let nodes=h.render();nodes.find(n=>n.props?.className==='warehouse-sort-button'&&text(n).startsWith('增加')).props.onClick();nodes=h.render();
+ const h=harness({warehouse_focus_items:query(rows)});let nodes=h.render();nodes.find(n=>n.props?.className==='warehouse-sort-button'&&text(n).startsWith('区间增加')).props.onClick();nodes=h.render();
  assert.deepEqual(Array.from(nodes.find(n=>n.props?.id==='warehouse-cards').props.displayRows,r=>r.observation_id),[10,2]);
  nodes.find(n=>n.props?.label==='销量对比').props.onChange('day_before_yesterday');nodes=h.render();
  assert.deepEqual(Array.from(nodes.find(n=>n.props?.id==='warehouse-cards').props.displayRows,r=>r.observation_id),[2,10]);
- assert.equal(nodes.find(n=>n.type==='th'&&text(n).startsWith('增加')).props['aria-sort'],'descending');
+ assert.equal(nodes.find(n=>n.type==='th'&&text(n).startsWith('区间增加')).props['aria-sort'],'descending');
 });
 
 test('occasion modules and all arrivals share comparison selection and the same SKU dialog',()=>{
@@ -304,19 +304,19 @@ test('category, search and comparison changes reset page and evidence while pres
  const {overrides}=completeCatalogue130(),h=harness(overrides);let nodes=h.render();
  const next=()=>{nodes.find(node=>node.type==='button'&&text(node)==='下一页').props.onClick();nodes=h.render();};
  const openSource=()=>{const cards=nodes.find(node=>node.props?.id==='warehouse-cards');cards.props.onOpen('source',cards.props);nodes=h.render();assert.ok(nodes.some(node=>node.type==='SourceSidebar'));};
- next();openSource();nodes.find(node=>node.props?.className==='warehouse-sort-button'&&text(node).startsWith('增加')).props.onClick();nodes=h.render();
+ next();openSource();nodes.find(node=>node.props?.className==='warehouse-sort-button'&&text(node).startsWith('区间增加')).props.onClick();nodes=h.render();
  assert.equal(pageCardIds(nodes)[0],1079);assert.match(text(nodes.find(node=>node.props?.className==='pdd-pagination')),/1 \/ 6/);assert.equal(nodes.some(node=>node.type==='SourceSidebar'),false);
  next();openSource();nodes.find(node=>node.props?.label==='商品品类').props.onChange('standee');nodes=h.render();
  let cards=nodes.find(node=>node.props?.id==='warehouse-cards');assert.equal(cards.props.displayRows.length,65);assert.ok(cards.props.displayRows.every(row=>row.title.includes('立牌')));
  assert.match(text(nodes.find(node=>node.props?.className==='pdd-pagination')),/1 \/ 3/);assert.equal(nodes.some(node=>node.type==='SourceSidebar'),false);
- assert.equal(nodes.find(node=>node.type==='th'&&text(node).startsWith('增加')).props['aria-sort'],'descending');
+ assert.equal(nodes.find(node=>node.type==='th'&&text(node).startsWith('区间增加')).props['aria-sort'],'descending');
  assert.ok(cards.props.scopeFilters.some(filter=>filter.field==='product_category'&&String(filter.value).includes('立牌')));
  next();openSource();nodes.find(node=>node.type==='input'&&node.props?.['aria-label']==='搜索数仓商品').props.onChange({target:{value:' 128'}});nodes=h.render();
  cards=nodes.find(node=>node.props?.id==='warehouse-cards');assert.deepEqual(Array.from(cards.props.displayRows,row=>row.observation_id),[1128]);assert.equal(cards.props.displayRows[0].yipin_value,null);
  assert.deepEqual(Array.from(cards.props.sourceRows,row=>row.observation_id),[1128]);assert.equal(nodes.some(node=>node.type==='SourceSidebar'),false);assert.match(text(nodes.find(node=>node.props?.className==='pdd-pagination')),/1 \/ 1/);
  openSource();nodes.find(node=>node.props?.label==='销量对比').props.onChange('day_before_yesterday');nodes=h.render();
  assert.equal(nodes.some(node=>node.type==='SourceSidebar'),false);assert.equal(nodes.find(node=>node.props?.label==='商品品类').props.value,'standee');
- assert.equal(nodes.find(node=>node.type==='th'&&text(node).startsWith('增加')).props['aria-sort'],'descending');
+ assert.equal(nodes.find(node=>node.type==='th'&&text(node).startsWith('区间增加')).props['aria-sort'],'descending');
  cards=nodes.find(node=>node.props?.id==='warehouse-cards');assert.deepEqual(Array.from(cards.props.displayRows,row=>row.observation_id),[1128]);
  guard.reviewedNarrativeQueries(cards.props,{...queries,...overrides});
 });
@@ -375,4 +375,35 @@ test('date dropdown clears category, search, sort, source and SKU selections bef
  assert.equal(nodes.some(node=>node.type==='SourceSidebar'),false);assert.equal(nodes.find(node=>node.type==='SkuDialog').props.row,null);
  const cards=nodes.find(node=>node.props?.id==='warehouse-cards');assert.deepEqual(Array.from(cards.props.displayRows,row=>row.observation_id),[1]);assert.ok(cards.props.sourceRows.every(row=>row.date==='2026-10-04'));
  assert.match(text(nodes.find(node=>node.props?.className==='pdd-pagination')),/1 \/ 1/);assert.equal(cards.props.scopeFilters.find(filter=>filter.field==='product_category').value,'全部品类');
+});
+
+
+test('new-product clues receives the user cutoff and current shop only, keeping the original collection unchanged',()=>{
+ const h=harness();let nodes=h.render(),clues=nodes.find(n=>n.type==='NewProductClues');
+ assert.equal(clues.props.shopId,'A');assert.equal(clues.props.asOfDate,'2026-10-06');assert.ok(clues.props.products.every(row=>row.shop_id==='A'));
+ nodes.find(n=>n.props?.label==='监测截至日期').props.onChange('2026-10-04');nodes=h.render();clues=nodes.find(n=>n.type==='NewProductClues');
+ assert.equal(clues.props.asOfDate,'2026-10-04');assert.ok(clues.props.products.every(row=>row.date==='2026-10-04'));
+});
+test('interest lane sorts only zero and unknown sales with source-bound raw interest and accessible sort controls',()=>{
+ const interest=(value)=>({want_pin_value:value,want_pin_precision:'exact_display',want_pin_unit:'人',want_pin_raw:`${value}人想拼`});
+ const rows=[{...focused[0],...interest(900)},{...extra[2],...interest(2)},{...extra[4],...interest(12)},{...extra[4],observation_id:80,track_id:'unknown-extra'}];
+ const h=harness({warehouse_focus_items:query(rows),warehouse_records:query(rows)});let nodes=h.render();
+ const tabs=nodes.find(n=>n.props?.id==='warehouse-focus-tabs');assert.match(tabs.props.items.find(i=>i.id==='want_pin').label,/3$/);tabs.props.onChange('want_pin');nodes=h.render();
+ let cards=nodes.find(n=>n.props?.id==='warehouse-cards');assert.deepEqual(Array.from(cards.props.displayRows,r=>r.observation_id),[14,12,80]);assert.match(text(cards),/12 人/);assert.match(text(cards),/2 人/);assert.match(text(cards),/未显示/);
+ assert.equal(nodes.find(n=>n.type==='th'&&text(n).startsWith('想拼')).props['aria-sort'],'descending');guard.reviewedNarrativeQueries(cards.props,{...queries,warehouse_focus_items:query(rows),warehouse_records:query(rows)});
+ nodes.find(n=>n.props?.['aria-label']==='想拼人数：点击按升序排序').props.onClick();nodes=h.render();cards=nodes.find(n=>n.props?.id==='warehouse-cards');assert.deepEqual(Array.from(cards.props.displayRows,r=>r.observation_id),[12,14,80]);assert.equal(nodes.find(n=>n.type==='th'&&text(n).startsWith('想拼')).props['aria-sort'],'ascending');
+ assert.equal(cards.props.displayRows.find(row=>row.observation_id===80).yipin_value,null);assert.equal(cards.props.displayRows.find(row=>row.observation_id===12).yipin_value,0);assert.equal(nodes.filter(n=>n.props?.className==='warehouse-sku-button').length,0);
+});
+
+test('only-partial warehouse labels its imported scope, keeps zero separate from missing and marks cards as partial without inventing comparisons',()=>{
+ const date='2026-10-08',rows=[{observation_id:910,shop_id:'A',run_id:'partial',date,title:'合成零销量',track_id:'p0',is_complete:false,view_order:1,sales_raw:'已拼0件',sales_value:0,sales_label:'已拼',sales_unit:'件',sales_precision:'exact_display',yipin_value:0,category:'yipin_zero',yesterday_status:'target_incomplete'},{observation_id:911,shop_id:'A',run_id:'partial',date,title:'合成未知销量',track_id:'p1',is_complete:false,view_order:2,sales_value:null,sales_precision:'missing',yipin_value:null,category:'unknown',yesterday_status:'target_incomplete'}],overrides={warehouse_days:query([{shop_id:'A',date,run_id:'partial',is_complete:false,card_count:2,version_count:1,all_run_ids:['partial'],observed_to:date+'T01:00:00Z'}]),warehouse_focus_summary:query([{shop_id:'A',date,run_id:'partial',is_complete:false}]),warehouse_focus_items:query(rows),warehouse_records:query(rows),warehouse_watch_records:query(rows),observations:query(rows)};
+ const nodes=harness(overrides).render(),cards=nodes.find(n=>n.props?.id==='warehouse-cards');assert.equal(nodes.find(n=>n.props?.id==='warehouse-cards-section').props.title,'已采集商品（部分）');assert.match(text(nodes),/本轮已读 2 张商品已入库/);assert.match(text(nodes),/不代表全店商品总数/);assert.match(text(cards),/部分轮/);assert.equal(cards.props.displayRows.length,2);assert.equal(cards.props.displayRows.find(r=>r.observation_id===910).yipin_value,0);assert.equal(cards.props.displayRows.find(r=>r.observation_id===911).yipin_value,null);assert.ok(cards.props.displayRows.every(r=>r.yesterday_delta==null&&r.is_complete===false));for(const wrapper of nodes.filter(n=>n.type==='DataComponent'))guard.reviewedNarrativeQueries(wrapper.props,{...queries,...overrides});
+});
+
+test('default warehouse comparison shows the actual Oct 9 to Oct 11 interval and keeps strict yesterday selectable',()=>{
+ const current={...focused[0],date:'2026-10-11',run_id:'gap-new',observed_at:'2026-10-11T03:00:00Z',previous_status:'comparable',previous_baseline_date:'2026-10-09',previous_baseline_run_id:'gap-old',previous_baseline_observation_id:500,previous_baseline_value:20,previous_delta:15,previous_growth_rate:.75,previous_comparison_days:2,previous_match_basis:'confirmed_goods_id',previous_rapid_growth:false,yesterday_status:'missing_baseline',yesterday_delta:null,yesterday_baseline_value:null};
+ const own={warehouse_days:query([{shop_id:'A',date:'2026-10-11',run_id:'gap-new',is_complete:true,observed_to:'2026-10-11T03:00:00Z'}]),warehouse_records:query([current]),warehouse_focus_summary:query([{shop_id:'A',run_id:'gap-new',previous_baseline_date:'2026-10-09'}]),warehouse_focus_items:query([current])};
+ const h=harness(own);let nodes=h.render(),control=nodes.find(node=>node.props?.label==='销量对比');assert.equal(control.props.value,'previous');assert.deepEqual(Array.from(control.props.choices),['previous','yesterday','day_before_yesterday']);assert.match(text(nodes),/2026-10-09 → 2026-10-11 · 间隔 2 天/);
+ const table=nodes.find(node=>node.props?.id==='warehouse-cards');assert.match(text(table),/前次销量2026-10-09/);assert.match(text(table),/区间增加/);assert.doesNotMatch(text(table),/单日增量/);
+ control.props.onChange('yesterday');nodes=h.render();assert.match(text(nodes.find(node=>node.props?.id==='warehouse-cards')),/昨日销量2026-10-10/);assert.equal(nodes.find(node=>node.props?.id==='warehouse-cards').props.displayRows[0].previous_delta,15);
 });

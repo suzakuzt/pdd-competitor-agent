@@ -1,0 +1,23 @@
+.agent-chat-workspace .agent-task-brief{border:1px solid var(--border);border-radius:12px;padding:14px 16px;margin:0 0 14px;background:var(--surface)}
+.agent-chat-workspace .agent-task-compact{padding:0;border:0;background:transparent;margin:0 0 8px}
+.agent-task-compact>summary{cursor:pointer;color:var(--secondary);font-size:11px;line-height:1.6;width:fit-content}
+.agent-task-compact>summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.agent-task-compact[open]>.agent-task-title{margin-top:10px}
+.agent-task-title{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.agent-task-title strong{font-size:14px;font-weight:600;line-height:1.6;overflow-wrap:anywhere}
+.agent-task-title>span{white-space:nowrap;font-size:11px;color:var(--secondary);padding:3px 7px;border-radius:6px;background:var(--surface-raised)}
+.agent-task-owner{display:block;color:var(--secondary);font-size:11px;margin-top:4px}
+.agent-task-steps{display:flex;gap:10px 22px;flex-wrap:wrap;list-style:none;padding:0;margin:12px 0 0;font-size:11px;color:var(--secondary)}
+.agent-task-steps>li{display:flex;align-items:center;gap:6px}
+.agent-task-steps i{width:6px;height:6px;flex:none;border:1px solid var(--border-strong);border-radius:50%}
+.agent-task-steps [data-step-state="running"]{color:var(--agent-accent)}
+.agent-task-steps [data-step-state="running"] i{background:var(--agent-accent);border-color:var(--agent-accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--agent-accent) 12%,transparent)}
+.agent-task-steps [data-step-state="completed"] i{background:var(--agent-mint);border-color:var(--agent-mint)}
+.agent-task-brief[data-task-state="blocked"] .agent-task-title>span{color:var(--agent-amber)}
+.agent-task-brief[data-task-state="completed"] .agent-task-title>span{color:var(--agent-mint)}
+.agent-chat-workspace .agent-follow-up-result{border-top:1px solid var(--border);padding-top:14px;margin-top:16px}
+.agent-follow-up-result>h3{font-size:14px;font-weight:600;margin:0 0 12px}
+.agent-chat-workspace .agent-handoff-source{font-size:11px;color:var(--secondary);margin:10px 0 7px}
+.agent-chat-workspace .agent-welcome>p{font-size:16px;line-height:1.7;max-width:52ch}
+.agent-chat-workspace .agent-welcome-goals{display:flex;flex-wrap:wrap;gap:8px}
+@media(max-width:640px){.agent-task-title{gap:8px}.agent-task-steps{gap:9px 14px}.agent-task-title strong{font-size:13px}}

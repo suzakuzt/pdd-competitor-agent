@@ -123,6 +123,16 @@ def _atomic_replace(path, value):
 
 
 def save_tracking(project, shop_id, status, expected_revision):
+    from .project_maintenance import MaintenanceBusy
+    from .protected_state_lock import protected_state_lock as maintenance_lock
+    try:
+        with maintenance_lock(project, blocking=False):
+            return _save_tracking_locked(project, shop_id, status, expected_revision)
+    except MaintenanceBusy as error:
+        raise TrackingBusy('前店正在保存与验收，跟踪设置暂未变更；请等待原任务。') from error
+
+
+def _save_tracking_locked(project, shop_id, status, expected_revision):
     """Save explicit intent only. Caller must first resolve a reviewed target."""
     path = _path(project, shop_id)
     if not isinstance(status, str) or status not in STATUSES:

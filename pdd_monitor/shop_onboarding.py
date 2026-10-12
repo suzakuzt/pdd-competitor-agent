@@ -14,8 +14,12 @@ import stat
 import uuid
 
 from .competitor_registry import _read_target, _target, register_target
+from .project_maintenance import MaintenanceBusy
+from .protected_state_lock import protected_state_lock as maintenance_lock
 
 ACTIVE = {'queued', 'running'}
+RETRY_COLLECTION = {'manual_review', 'failed', 'interrupted', 'cancelled',
+                    'needs_login', 'needs_url', 'needs_browser'}
 TARGET_ID = re.compile(r'target_[0-9a-f]{24}')
 ONBOARD_ID = re.compile(r'onboard_[0-9a-f]{32}')
 
@@ -70,7 +74,7 @@ class ShopOnboarding:
             raise ValueError('Target registration changed')
         return row, digest
 
-    def public(self, row, *, lightweight=False):
+    def public(self, row, *, lightweight=False, targets=None):
         result = {key: deepcopy(row[key]) for key in (
             'id', 'target_id', 'resolved_target_id', 'shop_id', 'shop_name', 'status', 'stage',
             'verification_job_id', 'collection_job_id', 'created_at', 'ended_at',
@@ -78,6 +82,11 @@ class ShopOnboarding:
             'identified_at', 'collection_requested_at') if key in row}
         child_id = row.get('collection_job_id') or row.get('verification_job_id')
         child = next((job for job in self.collection.state['jobs'] if job['id'] == child_id), None)
+        if row.get('collection_job_id') and child and (
+                child.get('kind') != 'shop' or child.get('shop_id') != row.get('shop_id')
+                or child.get('onboarding_id') != row['id']):
+            child = None
+            result['child_scope_unconfirmed'] = True
         if child:
             # Probe bodies and evidence remain on disk; the UI needs only status.
             # The directory is a navigation/progress read, not a fresh image
@@ -86,17 +95,25 @@ class ShopOnboarding:
             result['job'] = {key: deepcopy(job[key]) for key in (
                 'id', 'kind', 'shop_id', 'shop_name', 'status', 'message', 'reason',
                 'started_at', 'ended_at', 'elapsed_seconds', 'image_summary',
-                'dashboard_built', 'cancel_requested', 'progress', 'ai_requests') if key in job}
+                'dashboard_built', 'cancel_requested', 'ai_requests') if key in job}
+            from .collection_service import public_collection_job_metadata
+            result['job'].update(public_collection_job_metadata(self.project, child))
             if row['status'] in ACTIVE and child['status'] in ACTIVE:
                 result['status'] = child['status']
-            if child.get('status') == 'running':
-                try:
-                    progress, _ = read_evidence(self.project, self.collection.directory / child_id / 'progress.json')
-                    result['job']['progress'] = progress
-                except (OSError, ValueError):
-                    pass
         result.update(execution_mode='fixed_program', ai_requests=0)
         result['can_collect'] = row['status'] == 'ready' and not row.get('cancel_requested')
+        result['can_retry_collection'] = False
+        from .shop_management import require_active_target, ShopDeleted
+        try:
+            require_active_target(self.project, row['target_id'], targets, allow_unknown=bool(row.get('pending_registration')))
+        except ShopDeleted:
+            result.update(can_collect=False, is_deleted=True)
+        if not result.get('is_deleted') and row.get('status') in RETRY_COLLECTION:
+            try:
+                self._retry_collection_binding(row, targets=targets)
+                result['can_retry_collection'] = True
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error):
+                pass
         return result
 
     def start(self, payload):
@@ -106,6 +123,7 @@ class ShopOnboarding:
         if retry and payload['retry'] is not True:
             raise ValueError('A retry must be explicitly requested')
         from .collection_service import TERMINAL, browser_mode, public_shop_entry_url, stamp
+        from .shop_management import require_active_target, require_active_shop
         with self.collection.lock:
             if 'url' in payload:
                 name, url = payload['name'], payload['url']
@@ -113,12 +131,38 @@ class ShopOnboarding:
                         or not isinstance(url, str) or not 1 <= len(url) <= 4096):
                     raise ValueError('Invalid onboarding name/link')
                 candidate = _target(name, url)
+                require_active_target(self.project, candidate['target_id'], allow_unknown=True)
+                if candidate.get('shop_id'):
+                    require_active_shop(self.project, candidate['shop_id'])
                 public_shop_entry_url(candidate['source_url'])
                 if browser_mode(self.project) != 'local_chrome':
                     return 409, {'status': 'needs_browser', 'message': '请使用本机 Chrome 连接后开始接入。'}
-                registered = register_target(self.project, name, candidate['source_url'])
-                payload = {'target_id': registered['target']['target_id']}
+                # Only local request state is saved on the HTTP path. Registry,
+                # intake and browser work run from advance(), never here.
+                existing = next((row for row in reversed(self.rows)
+                                 if row['target_id'] == candidate['target_id']), None)
+                if existing:
+                    return (202 if existing['status'] in ACTIVE else 200), self.public(existing)
+                if sum(row['status'] in ACTIVE for row in self.rows) >= 12:
+                    return 409, {'status': 'queued', 'message': '接入队列已满，请等待当前任务结束。'}
+                row = {'id': 'onboard_' + uuid.uuid4().hex,
+                       'target_id': candidate['target_id'], 'original_url': candidate['source_url'],
+                       'shop_name': candidate['display_name'], 'status': 'queued',
+                       'mode': 'identity_only', 'stage': 'waiting_maintenance',
+                       'created_at': stamp(self.collection.clock()),
+                       'pending_registration': {'name': name, 'url': candidate['source_url']},
+                       'message': '接入请求已保存，排队等待前店保存与验收结束；无需重复添加。'}
+                rows = self.collection.state.setdefault('onboardings', [])
+                rows.append(row)
+                try:
+                    self.collection._save()
+                except OSError:
+                    rows.remove(row)
+                    raise
+                self.collection.wake.set()
+                return 202, self.public(row)
             target, digest = self.target(payload['target_id'])
+            require_active_target(self.project, target['target_id'])
             existing = next((row for row in reversed(self.rows) if row['target_id'] == target['target_id']), None)
             if existing and not retry:
                 return (202 if existing['status'] in ACTIVE else 200), self.public(existing)
@@ -161,13 +205,19 @@ class ShopOnboarding:
         may finish that exact request, but adding/retrying a link never sets it.
         Completed legacy workflows return their existing result, not a new run.
         """
-        if not isinstance(payload, dict) or set(payload) != {'id'}:
+        if not isinstance(payload, dict) or set(payload) not in ({'id'}, {'id', 'retry'}):
             raise ValueError('Collection accepts only a verified onboarding ID')
+        if 'retry' in payload:
+            if payload['retry'] is not True:
+                raise ValueError('Collection retry must be explicitly requested')
+            return self._retry_collection(payload['id'])
         from .collection_service import stamp
+        from .shop_management import require_active_target
         with self.collection.lock:
             self.status(id=payload['id'])
             row = next(row for row in self.rows if row['id'] == payload['id'])
             target, digest = self.target(row['target_id'])
+            require_active_target(self.project, target['target_id'])
             if digest != row['target_sha256'] or target.get('source_url') != row['original_url']:
                 raise ValueError('Original registered target changed')
             capture = self.child(row, 'shop', 'collection_job_id')
@@ -180,11 +230,16 @@ class ShopOnboarding:
             latest = next(item for item in reversed(self.rows) if item['target_id'] == row['target_id'])
             if row['status'] != 'ready' or row.get('cancel_requested') or latest['id'] != row['id']:
                 return 409, {**self.public(row), 'message': '请先完成此店铺识别，再点击开始采集。'}
-            probe = self.child(row, 'probe', 'verification_job_id')
+            probe = self._identity_probe(row)
             if not probe or probe['status'] != 'complete':
                 raise ValueError('Verified storefront worker is missing')
             identity = row.get('shop_id'), row.get('resolved_target_id')
-            self.verify(row, probe)
+            try:
+                self.verify(row, probe)
+            except MaintenanceBusy:
+                # Keep this explicit consent; advance retries the same proof
+                # behind the gate before it can dispatch any collection.
+                pass
             if identity != (row.get('shop_id'), row.get('resolved_target_id')):
                 raise ValueError('Verified storefront identity changed')
             before = deepcopy(row)
@@ -197,6 +252,109 @@ class ShopOnboarding:
             except OSError:
                 row.clear(); row.update(before)
                 raise
+            self.advance()
+            self.collection.wake.set()
+            return (202 if row['status'] in ACTIVE else 409), self.public(row)
+
+    def _identity_probe(self, row):
+        """A retry may reuse one immutable identity proof, never old product data."""
+        source_id = row.get('identity_source_id')
+        if source_id is None:
+            return self.child(row, 'probe', 'verification_job_id')
+        if not isinstance(source_id, str) or not ONBOARD_ID.fullmatch(source_id):
+            raise ValueError('Invalid reused identity source')
+        source = next((item for item in self.rows if item['id'] == source_id), None)
+        if not source or source is row or source.get('identity_source_id'):
+            raise ValueError('Reused identity source must be an original verification')
+        for key in ('target_id', 'target_sha256', 'original_url', 'resolved_target_id',
+                    'shop_id', 'shop_name', 'intake_receipt_sha256', 'identified_at'):
+            if not row.get(key) or row[key] != source.get(key):
+                raise ValueError('Reused identity binding differs')
+        return self.child(source, 'probe', 'verification_job_id')
+
+    def _retry_collection_binding(self, row, *, targets=None):
+        """Read-only proof and occupancy checks used by both UI and action."""
+        from .collection_service import TERMINAL
+        from .shop_management import require_active_target, require_active_shop, _default_active_check
+        if row.get('status') not in RETRY_COLLECTION or not row.get('identified_at'):
+            raise ValueError('Only an identified, unsuccessful collection can be retried')
+        latest = next(item for item in reversed(self.rows) if item['target_id'] == row['target_id'])
+        if latest['id'] != row['id']:
+            raise ValueError('Only the latest attempt can be retried')
+        target, digest = self.target(row['target_id'])
+        require_active_target(self.project, target['target_id'], targets)
+        if digest != row.get('target_sha256') or target.get('source_url') != row.get('original_url'):
+            raise ValueError('Original registered target changed')
+        capture = self.child(row, 'shop', 'collection_job_id')
+        if not capture or capture.get('shop_id') != row.get('shop_id') or capture.get('status') not in RETRY_COLLECTION:
+            raise ValueError('A stopped unsuccessful collection is required')
+        if (self.collection.active or any(job.get('status') not in TERMINAL
+                or job.get('host_status_unavailable') or job.get('host_attempt_open')
+                for job in self.collection.state['jobs'])):
+            raise ValueError('Wait until all original workers have stopped')
+        probe = self._identity_probe(row)
+        if not probe or probe.get('status') != 'complete':
+            raise ValueError('Original verified identity worker is missing')
+        evidence, _, _, resolved, directory = self._verification_evidence(row, probe)
+        if (resolved['target_id'], resolved['shop_id'], evidence['shopName']) != (
+                row.get('resolved_target_id'), row.get('shop_id'), row.get('shop_name')):
+            raise ValueError('Saved identity differs from its original proof')
+        require_active_target(self.project, resolved['target_id'], targets)
+        require_active_shop(self.project, resolved['shop_id'], targets=targets)
+        stored, stored_digest = read_evidence(self.project, directory / 'intake_evidence.json')
+        receipt_id = row.get('intake_receipt_sha256')
+        if stored != evidence or not isinstance(receipt_id, str) or not re.fullmatch(r'[0-9a-f]{64}', receipt_id):
+            raise ValueError('Saved intake binding is missing')
+        receipt, _ = read_evidence(self.project, self.project / 'state/competitors/intakes' / (receipt_id + '.json'))
+        computed = hashlib.sha256(json.dumps(receipt, sort_keys=True, ensure_ascii=False,
+                                             separators=(',', ':')).encode('utf-8')).hexdigest()
+        host = receipt.get('host_evidence', {})
+        if not isinstance(host, dict):
+            raise ValueError('Invalid archived identity evidence descriptor')
+        if (computed != receipt_id or receipt.get('original_input_url') != row['original_url']
+                or receipt.get('stable_target_id') != resolved['target_id']
+                or receipt.get('shop_id') != resolved['shop_id']
+                or receipt.get('observed_shop_name') != evidence['shopName']
+                or receipt.get('resolved_storefront_url') != evidence['sourceUrl']
+                or host.get('sha256') != stored_digest
+                or host.get('file') != 'evidence/' + stored_digest + '.json'):
+            raise ValueError('Saved identity receipt differs')
+        if read_evidence(self.project, self.project / 'state/competitors/intakes' / host['file'])[1] != stored_digest:
+            raise ValueError('Archived identity evidence changed')
+        _default_active_check(self.project, {row['target_id'], resolved['target_id']}, resolved['shop_id'])
+        return probe
+
+    def _retry_collection(self, onboarding_id):
+        from .collection_service import stamp
+        with self.collection.lock:
+            self.status(id=onboarding_id)
+            original = next(item for item in self.rows if item['id'] == onboarding_id)
+            existing = next((item for item in reversed(self.rows)
+                             if item.get('collection_retry_of') == onboarding_id), None)
+            if existing:
+                return (202 if existing['status'] in ACTIVE else 200), self.public(existing)
+            try:
+                self._retry_collection_binding(original)
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error):
+                return 409, {**self.public(original), 'message': '本次采集尚未安全结束或身份凭证需复核；暂不能重试。'}
+            row = {key: deepcopy(original[key]) for key in (
+                'target_id', 'target_sha256', 'original_url', 'resolved_target_id',
+                'shop_id', 'shop_name', 'intake_receipt_sha256', 'identified_at')}
+            requested_at = stamp(self.collection.clock())
+            row.update(id='onboard_' + uuid.uuid4().hex, status='queued', stage='collect_shop',
+                       mode='identity_only', created_at=stamp(self.collection.clock()),
+                       collection_requested_at=requested_at,
+                       identity_source_id=original.get('identity_source_id') or original['id'],
+                       collection_retry_of=original['id'], retry_of=original['id'],
+                       message='店铺身份凭证已复核，正在准备重新采集本店。')
+            self.rows.append(row)
+            try:
+                self.collection._save()
+            except OSError:
+                self.rows.remove(row)
+                raise
+            # Persist this explicit retry's consent before queueing a worker.
+            # Restart advances this same row, never an additional capture.
             self.advance()
             self.collection.wake.set()
             return (202 if row['status'] in ACTIVE else 409), self.public(row)
@@ -271,44 +429,31 @@ class ShopOnboarding:
         """Small read-only directory, independent of expensive dashboard builds."""
         from .collection_service import stamp
         from .competitor_registry import build_targets
-        runs = []
-        database = self.project / 'data/monitor.sqlite3'
-        if database.is_file():
-            # Project only identity/summary fields. Never load snapshot bytes,
-            # product rows or images into this navigation endpoint.
-            connection = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=3)
-            try:
-                connection.row_factory = sqlite3.Row
-                connection.execute('PRAGMA query_only = ON')
-                rows = connection.execute('''
-                    SELECT r.run_id, r.shop_id, r.source_url, r.status,
-                           r.observed_from, r.observed_to, r.observed_to_epoch,
-                           r.end_boundary_observed,
-                           COALESCE(json_extract(r.snapshot_json, '$.shopName'), s.shop_name) AS shop_name,
-                           json_extract(r.snapshot_json, '$.sourceUrl') AS snapshot_source,
-                           json_extract(r.snapshot_json, '$.shopId') AS snapshot_shop_id,
-                           json_extract(r.snapshot_json, '$.mallId') AS snapshot_mall_id,
-                           (SELECT count(*) FROM observations o WHERE o.run_id = r.run_id) AS card_count
-                    FROM runs r JOIN shops s ON s.shop_id = r.shop_id
-                ''')
-                for item in rows:
-                    run = dict(item)
-                    run['snapshot_metadata'] = {
-                        key: value for key, value in (
-                            ('sourceUrl', run.pop('snapshot_source') or run['source_url']),
-                            ('shopId', run.pop('snapshot_shop_id')),
-                            ('mallId', run.pop('snapshot_mall_id'))) if value is not None
-                    }
-                    runs.append(run)
-            finally:
-                connection.close()
+        from .shop_run_summary import read_run_summaries
+        runs = read_run_summaries(self.project)
         with self.collection.lock:
             targets, _ = build_targets(self.project, runs)
             latest = {}
             for row in self.rows:
-                latest[row['target_id']] = self.public(row, lightweight=True)
+                # Reuse only this request's verified catalog. Each management
+                # guard still reads current metadata; action calls rebuild their
+                # own identity catalog and keep the original evidence checks.
+                latest[row['target_id']] = self.public(row, lightweight=True, targets=targets)
             onboardings = list(latest.values())
             for target in targets:
+                busy = bool(self.collection.active or any(
+                    job['status'] in ('queued', 'running', 'awaiting_host', 'host_claiming', 'awaiting_browser', 'validating')
+                    or job.get('host_status_unavailable') or job.get('host_attempt_open')
+                    for job in self.collection.state['jobs']) or any(row['status'] in ACTIVE for row in self.rows))
+                target.update(can_delete=not busy, management_block_reason='当前仍有采集或核验任务，请结束后再删除。' if busy else None)
+                own_runs = [run for run in runs if target.get('shop_id') and not target.get('identity_conflict') and run['shop_id'] == target['shop_id']]
+                last = max(own_runs, key=lambda run: run['observed_to_epoch'], default=None)
+                target['latest_card_count'] = last['card_count'] if last else None
+                target['latest_observed_at'] = last['observed_to'] if last else None
+                reference = next((run for run in own_runs if run['run_id'] == target.get('reference_run_id')), None)
+                target['reference_status'] = reference['status'] if reference else None
+                target['reference_end_boundary_observed'] = bool(reference and
+                    type(reference.get('end_boundary_observed')) in (bool, int) and reference['end_boundary_observed'] == 1)
                 own = latest.get(target['target_id'])
                 if own is None and target.get('shop_id') and not target.get('identity_conflict'):
                     own = next((row for row in reversed(onboardings)
@@ -322,11 +467,16 @@ class ShopOnboarding:
                     'id', 'shop_id', 'shop_name', 'kind', 'status', 'message', 'reason',
                     'created_at', 'started_at', 'ended_at', 'progress', 'image_summary',
                     'dashboard_built', 'onboarding_id') if key in latest_job} if latest_job else None)
-            return {'status': 'ok', 'targets': targets, 'onboardings': onboardings,
-                    'updated_at': stamp(self.collection.clock())}
+            from .shop_management import load_shop_management, management_categories
+            management, _ = load_shop_management(self.project)
+            from .shop_verification import verify_shop_directory
+            return verify_shop_directory({'status': 'ok', 'targets': targets, 'onboardings': onboardings,
+                    'shop_categories': management_categories(management),
+                    'management_revision': targets[0]['management_revision'] if targets else management['revision'],
+                    'updated_at': stamp(self.collection.clock())})
 
-    def verify(self, row, child):
-        from .collection_service import atomic, public_shop_entry_url
+    def _verification_evidence(self, row, child):
+        from .collection_service import public_shop_entry_url
         if (child.get('verify_storefront') is not True or child.get('url') != row['original_url']
                 or child.get('verification_worker_completed') is not True):
             raise ValueError('Storefront worker completion not verified')
@@ -351,6 +501,11 @@ class ShopOnboarding:
         started = datetime.fromisoformat(child['started_at'].replace('Z', '+00:00'))
         if observed.tzinfo is None or observed < started or observed > datetime.now(timezone.utc):
             raise ValueError('Storefront evidence is not from this verification')
+        return evidence, digest, page_digest, resolved, directory
+
+    def verify(self, row, child):
+        from .collection_service import atomic
+        evidence, digest, page_digest, resolved, directory = self._verification_evidence(row, child)
         evidence_path = directory / 'intake_evidence.json'
         if evidence_path.exists():
             if read_evidence(self.project, evidence_path)[0] != evidence:
@@ -372,16 +527,46 @@ class ShopOnboarding:
     def advance(self):
         """Called inside the collection lock, never from a client polling loop."""
         from .collection_service import TERMINAL, confirmed_shop_release
+        from .shop_management import require_active_target
         for row in self.rows:
             if row['status'] not in ACTIVE:
                 continue
             before = deepcopy(row)
             try:
+                # Pending rows have no public registry file yet. Cancellation
+                # must be checked before registration or opening any page.
+                if row.get('pending_registration'):
+                    if row.get('cancel_requested'):
+                        self.stop(row, 'cancelled', 'operator_cancelled', '接入排队已取消，未打开店铺。')
+                        continue
+                    pending = row['pending_registration']
+                    if not isinstance(pending, dict) or set(pending) != {'name', 'url'}:
+                        raise ValueError('Invalid deferred registration request')
+                    candidate = _target(pending['name'], pending['url'])
+                    if (candidate['target_id'], candidate['source_url']) != (row['target_id'], row['original_url']):
+                        raise ValueError('Deferred registration scope changed')
+                    from .shop_management import require_active_shop
+                    # Never block while CollectionService's RLock is held.
+                    with maintenance_lock(self.project, blocking=False):
+                        require_active_target(self.project, candidate['target_id'], allow_unknown=True)
+                        if candidate.get('shop_id'):
+                            require_active_shop(self.project, candidate['shop_id'])
+                        register_target(self.project, pending['name'], pending['url'])
+                        registered, digest = self.target(row['target_id'])
+                        if registered['source_url'] != row['original_url']:
+                            raise ValueError('Deferred registered source differs')
+                        row['target_sha256'] = digest
+                        row.pop('pending_registration')
+                        row.update(stage='verify_storefront', message='链接已登记，等待核验店铺。')
+                        # A crash before this save retries the same immutable
+                        # target, rather than fabricating a new request.
+                        self.collection._save()
                 target, digest = self.target(row['target_id'])
+                require_active_target(self.project, target['target_id'])
                 if digest != row['target_sha256'] or target.get('source_url') != row['original_url']:
                     raise ValueError('Original registered target changed')
                 capture = self.child(row, 'shop', 'collection_job_id')
-                probe = self.child(row, 'probe', 'verification_job_id')
+                probe = self._identity_probe(row)
                 child = capture or probe
                 if row.get('cancel_requested'):
                     if child and child['status'] == 'running':
@@ -407,6 +592,9 @@ class ShopOnboarding:
                         row.update(status='running', stage='collect_shop', message=capture.get('message') or '正在采集已核验店铺。')
                     continue
                 if probe is None:
+                    # Avoid dispatching new browser work while publication is busy.
+                    with maintenance_lock(self.project, blocking=False):
+                        pass
                     code, response = self.collection.verify_storefront(row['original_url'], onboarding_id=row['id'])
                     if code != 202:
                         self.stop(row, 'failed', 'verification_not_queued', response.get('message') or '店铺核验未启动。')
@@ -447,6 +635,11 @@ class ShopOnboarding:
                 if capture.get('shop_id') != row['shop_id'] or capture.get('kind') != 'shop':
                     raise ValueError('Unexpected collection child scope')
                 row.update(collection_job_id=capture['id'], status='running', stage='collect_shop', message='店铺身份已核验，等待全店采集。')
+            except MaintenanceBusy:
+                row.update(status='queued', stage='waiting_maintenance',
+                           message='前店正在保存与验收，本次接入已排队；完成后继续原请求，无需重复采集。')
+                row.pop('ended_at', None)
+                row.pop('reason', None)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError):
                 self.stop(row, 'manual_review', 'onboarding_evidence_unconfirmed', '接入证据或状态未通过核验；已保存记录保留，未重复发起采集。')
             finally:

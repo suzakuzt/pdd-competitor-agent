@@ -63,22 +63,33 @@ function classify(error,driverStop=null){
  if(driverStop)return {phase:'manual_review',reason:driverStop};
  return {phase:'manual_review',reason:'unclassified_capture_error'};
 }
-async function scanBatches(directory,recorded=[]){
+async function scanBatches(directory,recorded=[],ownedCache=null){
  const batchDir=path.join(directory,'batches');await ordinary(batchDir,'directory');
  const names=(await fs.readdir(batchDir)).filter(n=>/^batch_\d+\.json$/.test(n)).sort();
  const old=new Map(recorded.map(r=>[r.file,r]));const entries=[];let anomaly=null;
  for(let i=0;i<names.length;i++){
-  const file=names[i];await ordinary(path.join(batchDir,file));const bytes=await fs.readFile(path.join(batchDir,file));
-  const digest=sha(bytes),prior=old.get(file);
+  const file=names[i],prior=old.get(file),cached=ownedCache?.get(file);
+  if(file!==`batch_${String(i+1).padStart(4,'0')}.json`)anomaly ||= 'non_contiguous_checkpoint_files';
+  // Only this live owner's already verified immutable receipts may be reused.
+  // No raw page or persisted cache is trusted; full scans at seal/recovery still
+  // read and hash every original file, including unchanged-size replacements.
+  if(cached&&prior&&cached.sha256===prior.sha256&&cached.bytes===prior.bytes&&cached.verified===prior.verified){
+   entries.push({...cached});continue;
+  }
+  await ordinary(path.join(batchDir,file));const bytes=await fs.readFile(path.join(batchDir,file));
+  const digest=sha(bytes);
   if(prior&&prior.sha256!==digest)throw fail('CHECKPOINT_HASH_CONFLICT',`Recorded checkpoint was changed: ${file}`);
   const item={file,sha256:digest,bytes:bytes.length,verified:false};
-  if(file!==`batch_${String(i+1).padStart(4,'0')}.json`)anomaly ||= 'non_contiguous_checkpoint_files';
   try{item.page=JSON.parse(bytes.toString('utf8'));if(item.page.batch!==i+1)anomaly ||= 'checkpoint_batch_number_conflict';}
   catch{item.parseError=true;anomaly ||= 'incomplete_checkpoint_json';}
   if(!anomaly)item.verified=item.page.shopIdentityVerified===true&&!item.page.stop;
   entries.push(item);
  }
  for(const name of old.keys())if(!names.includes(name))throw fail('CHECKPOINT_MISSING',`Recorded checkpoint is missing: ${name}`);
+ if(ownedCache&&!anomaly){
+  ownedCache.clear();
+  for(const {page,...item} of entries)ownedCache.set(item.file,{...item});
+ }
  return {entries,anomaly};
 }
 const publicManifest=entries=>entries.map(({page,...item})=>item);
@@ -121,7 +132,7 @@ function addSessionEvidence(snapshot,state,recovered=false){
 export async function createCaptureSession(tab,directory,options={}){
  if(!tab?.playwright?.evaluate||typeof tab.scroll!=='function')throw fail('INVALID_TAB','An authorized existing CUA tab is required');
  const {parentSession=null,limits:requestedLimits,...driverOptions}=options;
- const allowed=new Set(['sourceUrl','checkpointReference','attemptId','shopName','browserName','browserTool','maxScrollViewports']);
+ const allowed=new Set(['sourceUrl','checkpointReference','attemptId','shopName','browserName','browserTool','maxScrollViewports','horizontalLayoutPolicy','scrollCoveragePolicy','frontierRecoveryPolicy','postWaitReadPolicy']);
  if(Object.keys(driverOptions).some(key=>!allowed.has(key)))throw fail('UNSUPPORTED_OPTION','Unsupported session option; arbitrary drivers and resume are not supported');
  if(typeof driverOptions.attemptId!=='string'||!driverOptions.attemptId.trim())throw fail('ATTEMPT_REQUIRED','A journal attemptId is required');
  if(typeof driverOptions.shopName!=='string'||!driverOptions.shopName.trim()||typeof driverOptions.checkpointReference!=='string'||!driverOptions.checkpointReference.trim())throw fail('INVALID_OPTIONS','Verified shop name and checkpoint reference are required');
@@ -163,20 +174,20 @@ export async function createCaptureSession(tab,directory,options={}){
   options:{browserName:'Codex In-app Browser',maxScrollViewports:3,...driverOptions},tabId:tab.id??null,limits,lineage,
   operation:null,operationCount:0,elapsedMs:0,progress:{batches:0,verifiedBatches:0,cards:0,pending:0,ended:false,stop:null},
   batchManifest:[],snapshot:null,importReady:false,checkpointIntegrityStatus:'verified',lastError:null,retry:{automatic:false,allowed:false,remaining:limits.maxFreshRetries-lineage.freshRetryIndex,reason:'session_not_finished'}};
- let driver,busy=false;const started=performance.now();
+ let driver,busy=false;const started=performance.now(),ownedCheckpointCache=new Map();
  try{driver=await createRenderedCapture(tab,path.join(resolved,'batches'),state.options);await commit(resolved,state,'session_created');}
  catch(error){throw fail('SESSION_INITIALIZATION_FAILED',`Session initialization failed; preserve directory for review (${error.code||error.name})`);}
  active.add(resolved);
  const status=()=>copy({...state,busy,directory:resolved});
  async function ownership(){const current=await loadSession(resolved);if(current.value.sessionId!==state.sessionId||current.value.revision!==state.revision)throw fail('SESSION_CHANGED','Session ownership or revision changed; no further browser action is allowed');}
- async function refresh(){
-  const scanned=await scanBatches(resolved,state.batchManifest);
+ async function refresh({full=false}={}){
+  const scanned=await scanBatches(resolved,state.batchManifest,full?null:ownedCheckpointCache);
   if(scanned.anomaly)throw fail('CHECKPOINT_INVALID',scanned.anomaly);
   state.batchManifest=publicManifest(scanned.entries);state.progress=copy(driver.status());delete state.progress.busy;
   state.elapsedMs=Math.round(performance.now()-started);
  }
  async function finish(phase,reason=null,event='session_sealed'){
-  await refresh();state.operation=null;state.phase=phase;state.importReady=state.progress.cards>0&&['complete','partial'].includes(phase);
+  await refresh({full:true});state.operation=null;state.phase=phase;state.importReady=state.progress.cards>0&&['complete','partial'].includes(phase);
   if(reason)state.lastError={code:reason,message:LABELS[phase]||'采集已停止'};
   if(state.progress.cards>0){
    let snapshot=await driver.snapshot(phase==='complete'?null:reason||'operator_sealed_partial');
@@ -186,6 +197,10 @@ export async function createCaptureSession(tab,directory,options={}){
    const saved=await writeNew(path.join(resolved,'snapshot.json'),snapshot);
    state.snapshot={...saved,status:snapshot.status,cardCount:snapshot.rows.length};
   }else if(phase==='partial'){state.phase='failed';if(state.lastError)state.lastError.message=LABELS.failed;}
+  // Snapshot serialization/write is asynchronous. Recheck the complete original
+  // set before the sealed state commit; a late mutation/new tail cannot publish.
+  const finalScan=await scanBatches(resolved,state.batchManifest);
+  if(finalScan.anomaly||JSON.stringify(publicManifest(finalScan.entries))!==JSON.stringify(state.batchManifest))throw fail('CHECKPOINT_CHANGED','Checkpoint set changed before sealing');
   state.retry=retryPolicy(state,reason);await commit(resolved,state,event);active.delete(resolved);return {...status(),busy:false};
  }
  async function persistFailure(error){
@@ -203,7 +218,10 @@ export async function createCaptureSession(tab,directory,options={}){
   if(state.progress.cards>=limits.maxCards)return 'card_count_limit';
   return null;
  }
- async function operate(kind){
+ async function operate(kind,stepOptions={}){
+  if(kind==='step'&&(!stepOptions||typeof stepOptions!=='object'||Array.isArray(stepOptions)||Object.keys(stepOptions).some(key=>key!=='stationaryRead')||
+     Object.hasOwn(stepOptions,'stationaryRead')&&typeof stepOptions.stationaryRead!=='boolean'))throw fail('INVALID_STEP_OPTIONS','Only an optional boolean stationaryRead is accepted');
+  if(kind==='step'&&stepOptions.stationaryRead===true&&(state.options.postWaitReadPolicy!=='formal_stationary_after_wait_v1'||!['bounded_frontier_reentry_v2','bounded_frontier_reentry_v3'].includes(state.options.frontierRecoveryPolicy)||state.options.scrollCoveragePolicy!=='inspected_dom_frontier_v1'||!(state.options.frontierRecoveryPolicy==='bounded_frontier_reentry_v3'?[1,2,3]:[1,2]).includes(state.progress.noProgressReads)))throw fail('INVALID_POST_WAIT_READ','The declared post-wait read requires a verified waiting frontier');
   if(busy)throw fail('SESSION_BUSY','Another session operation is still running');
   if(TERMINAL.has(state.phase))return status();
   if(kind==='capture'&&state.progress.verifiedBatches>0)throw fail('INITIAL_CAPTURE_ALREADY_DONE','Use step() after the initial capture; repeated capture clicks do not read again');
@@ -213,7 +231,7 @@ export async function createCaptureSession(tab,directory,options={}){
    await ownership();const limited=limitReason();if(limited)return await finish('partial',limited);
    state.phase='running';state.operationCount++;state.operation={kind,index:state.operationCount,startedAt:now()};
    await commit(resolved,state,'operation_started');
-   try{await driver[kind]();}
+   try{if(kind==='step')await driver.step(stepOptions);else await driver[kind]();}
    catch(error){const problem=classify(error,driver.status().stop);return await finish(problem.phase,problem.reason,'operation_failed_prefix_sealed');}
    await refresh();state.operation=null;
    if(state.progress.stop){const problem=classify(null,state.progress.stop);return await finish(problem.phase,problem.reason,'driver_stopped_prefix_sealed');}
@@ -226,12 +244,12 @@ export async function createCaptureSession(tab,directory,options={}){
  }
  async function seal(reason=null){
   if(busy)throw fail('SESSION_BUSY','Wait for the active operation before sealing');
-  if(TERMINAL.has(state.phase)){await verifySnapshot(resolved,state);return status();}
+  if(TERMINAL.has(state.phase)){await verifySnapshot(resolved,state);await scanBatches(resolved,state.batchManifest);return status();}
   if(reason!==null&&(typeof reason!=='string'||!reason.trim()||reason.length>500))throw fail('INVALID_REASON','Provide a short explicit partial-seal reason');
   busy=true;try{await ownership();const phase=driver.status().ended&&!reason?'complete':'partial';return await finish(phase,phase==='complete'?null:reason||'operator_sealed_partial');}
   catch(error){await persistFailure(error);throw error;}finally{busy=false;}
  }
- return {capture:()=>operate('capture'),step:()=>operate('step'),seal,status};
+ return {capture:()=>operate('capture'),step:(...args)=>{if(args.length>1)throw fail('INVALID_STEP_OPTIONS','Only one step options object is accepted');return operate('step',args.length?args[0]:{});},seal,status};
 }
 
 /** Read-only status for the host; this does not resume a browser session. */
@@ -274,8 +292,15 @@ export async function recoverCaptureSession(directory,{interruptionConfirmed=fal
   const latest=await loadSession(resolved);if(latest.sha256!==loaded.sha256)throw fail('SESSION_CHANGED','Session changed before recovery acquired its lock');
   const scanned=await scanBatches(resolved,state.batchManifest);state.batchManifest=publicManifest(scanned.entries);anomaly=scanned.anomaly;
   let current=null;
-  const replayTab={id:state.tabId,playwright:{evaluate:async()=>copy(current.page)},scroll:async(_point,direction,amount)=>{
+  const replayTab={id:state.tabId,playwright:{evaluate:async()=>copy(current.page)},scroll:async(_point,direction,amount,covered=null)=>{
    if(direction!=='down'||!current.page.scrollEvidence||Math.abs(amount-current.page.scrollEvidence.requestedViewportUnits)>1e-9)throw fail('REPLAY_SCROLL_CONFLICT','Recorded scroll does not match driver reconstruction');
+   if(covered){
+    const receipt=current.page.scrollEvidence.scrollReceipt;
+    if(!receipt||Object.keys(covered).filter(key=>key!=='frontierRecovery').some(key=>receipt[key]!==covered[key])||
+       (covered.frontierRecovery&&(receipt.frontierRecovery?.policy!==covered.frontierRecovery.policy||
+        receipt.frontierRecovery?.upPixels!==covered.frontierRecovery.upPixels)))throw fail('REPLAY_SCROLL_CONFLICT','Recorded covered-scroll receipt does not match driver reconstruction');
+    return copy(receipt);
+   }
   }};
   const replay=await createRenderedCapture(replayTab,scratch,state.options);
   let accepted=0;
@@ -283,7 +308,7 @@ export async function recoverCaptureSession(directory,{interruptionConfirmed=fal
    if(entry.parseError||entry.file!==`batch_${String(accepted+1).padStart(4,'0')}.json`){anomaly ||= 'incomplete_or_non_contiguous_durable_tail';break;}
    current=entry;
    try{
-    const outcome=await (entry.page.scrollEvidence?replay.step():replay.capture());
+    const outcome=await (entry.page.scrollEvidence?replay.step(entry.page.scrollEvidence.kind==='frontier_stationary_read_v1'?{stationaryRead:true}:{}):replay.capture());
     const regenerated=(await readJson(path.join(scratch,entry.file))).value;
     const fields=['batch','shopIdentityVerified','stop','complete','seen','pending'];
     if(fields.some(key=>regenerated[key]!==entry.page[key])){anomaly='replay_validation_conflict';break;}

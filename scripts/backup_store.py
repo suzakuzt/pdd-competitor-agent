@@ -193,7 +193,9 @@ def _paired_locks(project):
         connection.close()
 
 
-def create_backup(project, output, *, retain_restore=None, incremental=False, full_restore=False):
+def create_backup(project, output, *, retain_restore=None, incremental=False, full_restore=False, content_audit_out=None):
+    if content_audit_out is not None and not incremental:
+        raise BackupError('--return-content-audit requires --incremental')
     if incremental:
         if __package__:
             from .restic_backup import create_incremental_backup, ResticBackupError
@@ -201,7 +203,8 @@ def create_backup(project, output, *, retain_restore=None, incremental=False, fu
             from restic_backup import create_incremental_backup, ResticBackupError
         try:
             return create_incremental_backup(project, output, retain_restore=retain_restore,
-                                             full_restore=full_restore, helpers=sys.modules[__name__])
+                                             full_restore=full_restore, helpers=sys.modules[__name__],
+                                             content_audit_out=content_audit_out)
         except ResticBackupError as error:
             raise BackupError(str(error)) from error
     if full_restore:
@@ -336,15 +339,22 @@ def main(argv=None):
                         help='Use local restic v2: archive all sources, materialize and restore paired databases/schema')
     parser.add_argument('--full-restore', action='store_true',
                         help='Force a full archive restore drill for an incremental backup')
+    parser.add_argument('--return-content-audit', action='store_true',
+                        help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
+        content_audit = {} if args.return_content_audit else None
         manifest = create_backup(args.project, args.output, retain_restore=args.retain_restore,
-                                 incremental=args.incremental, full_restore=args.full_restore)
+                                 incremental=args.incremental, full_restore=args.full_restore,
+                                 content_audit_out=content_audit)
     except (OSError, sqlite3.Error, BackupError) as error:
         print(json.dumps({"ok": False, "error": f"{type(error).__name__}: {error}"}, ensure_ascii=False))
         return 1
-    print(json.dumps({"ok": True, "output": str(args.output.resolve()), "files": len(manifest["files"]),
-                      "source_unchanged": True, "backup_validation_ok": True, "restore_validation_ok": True}, ensure_ascii=False))
+    summary = {"ok": True, "output": str(args.output.resolve()), "files": len(manifest["files"]),
+               "source_unchanged": True, "backup_validation_ok": True, "restore_validation_ok": True}
+    if content_audit is not None:
+        summary['content_audit'] = content_audit
+    print(json.dumps(summary, ensure_ascii=False))
     return 0
 
 

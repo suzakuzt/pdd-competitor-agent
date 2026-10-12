@@ -157,8 +157,22 @@ class ShopOnboardingTests(unittest.TestCase):
         self.assertEqual(code, 202); self.assertEqual(first['target_id'], self.target['target_id'])
         code, repeated = self.service.onboard({'name': '新的界面备注', 'url': SHARE})
         self.assertEqual(repeated['id'], first['id'])
+        self.assertEqual(first['status'], 'queued')
+        self.assertEqual(first['stage'], 'waiting_maintenance')
+        self.assertNotIn('verification_job_id', first)
+        self.assertEqual(self.service.onboarding.rows[0]['pending_registration'], {'name': None, 'url': SHARE})
+        self.assertEqual(self.service.state['jobs'], [])
         self.assertEqual(self.target_path.read_bytes(), self.original_target)
+        with self.service.lock:
+            self.service.onboarding.advance()
+        current = self.status(first)
         self.assertEqual(len(self.service.state['jobs']), 1)
+        self.assertEqual(self.service.state['jobs'][0]['url'], SHARE)
+        self.assertEqual(self.service.state['jobs'][0]['onboarding_id'], first['id'])
+        self.assertEqual(current['verification_job_id'], self.service.state['jobs'][0]['id'])
+        self.assertNotIn('pending_registration', self.service.onboarding.rows[0])
+        self.assertEqual(self.target_path.read_bytes(), self.original_target)
+        self.assertEqual(self.calls, [])
         self.assertEqual(self.publishes, [])
 
     def test_same_name_different_explicit_links_have_independent_targets_and_jobs(self):
@@ -166,8 +180,16 @@ class ShopOnboardingTests(unittest.TestCase):
         other_url = 'https://mobile.yangkeduo.com/mall_page.html?ps=SYNTHETIC_OTHER'
         second = self.service.onboard({'name': '合成同名店', 'url': other_url})[1]
         self.assertNotEqual(first['target_id'], second['target_id'])
-        self.assertNotEqual(first['verification_job_id'], second['verification_job_id'])
+        self.assertNotEqual(first['id'], second['id'])
+        self.assertNotIn('verification_job_id', first)
+        self.assertNotIn('verification_job_id', second)
+        self.assertEqual(self.service.state['jobs'], [])
+        self.assertEqual([row['pending_registration']['url'] for row in self.service.onboarding.rows], [SHARE, other_url])
+        with self.service.lock:
+            self.service.onboarding.advance()
+        self.assertNotEqual(self.status(first)['verification_job_id'], self.status(second)['verification_job_id'])
         self.assertEqual([job['url'] for job in self.service.state['jobs']], [SHARE, other_url])
+        self.assertEqual([job['onboarding_id'] for job in self.service.state['jobs']], [first['id'], second['id']])
         self.assertEqual(self.calls, [])
 
     def test_direct_url_rejects_invalid_or_mixed_fields_before_registration(self):
@@ -444,8 +466,15 @@ class ShopOnboardingTests(unittest.TestCase):
         for thread in threads: thread.join(3)
         self.assertEqual(errors, []); self.assertEqual(len(outcomes), 2)
         self.assertEqual(outcomes[0][1]['id'], outcomes[1][1]['id'])
-        self.assertEqual(len(self.service.state['jobs']), 1)
+        self.assertEqual(self.service.state['jobs'], [])
+        self.assertTrue(all('verification_job_id' not in row for _, row in outcomes))
         self.assertEqual(len(self.service.state['onboardings']), 1)
+        with self.service.lock:
+            self.service.onboarding.advance()
+        self.assertEqual(len(self.service.state['jobs']), 1)
+        self.assertEqual(self.service.state['jobs'][0]['url'], SHARE)
+        self.assertEqual(self.service.state['jobs'][0]['onboarding_id'], outcomes[0][1]['id'])
+        self.assertEqual(self.calls, [])
 
     def test_failed_verification_enqueue_leaves_no_runnable_orphan(self):
         original_save, saves = self.service._save, []
@@ -526,6 +555,49 @@ class ShopOnboardingTests(unittest.TestCase):
         self.service.tick()
         self.assertEqual(self.service.state['onboardings'][0], original)
         self.assertEqual(len(self.calls), 2)
+
+    def test_directory_verifies_catalog_once_for_many_jobs_and_refreshes_next_read(self):
+        from pdd_monitor import competitor_registry
+        self.start()
+        for index in range(8):
+            target = register_target(self.root, f'合成目录店 {index}',
+                                     f'https://mobile.yangkeduo.com/mall_page.html?mall_id={90000 + index}')['target']
+            self.assertEqual(self.service.onboard({'target_id': target['target_id']})[0], 202)
+        before = self.service.path.read_bytes()
+        with patch.object(competitor_registry, 'build_targets', wraps=competitor_registry.build_targets) as build:
+            first = self.service.shop_directory()
+            self.assertEqual(build.call_count, 1)
+            self.assertEqual(len(first['onboardings']), 9)
+            fresh = register_target(self.root, '合成新增目录店',
+                                    'https://mobile.yangkeduo.com/mall_page.html?mall_id=99900')['target']
+            second = self.service.shop_directory()
+            self.assertEqual(build.call_count, 2)
+        self.assertNotIn(fresh['target_id'], {row['target_id'] for row in first['targets']})
+        self.assertIn(fresh['target_id'], {row['target_id'] for row in second['targets']})
+        self.assertEqual(self.service.path.read_bytes(), before)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.publishes, [])
+
+    def test_directory_catalog_reuse_still_reads_current_alias_deletion_metadata(self):
+        row = self.start(); self.service.tick()
+        original = self.service.shop_directory()
+        stable = next(target for target in original['targets']
+                      if target['target_id'] == self.status(row)['resolved_target_id'])
+        code, result = self.service.manage_shop({
+            'operation': 'delete', 'target_id': stable['target_id'],
+            'management_key': stable['management_key'], 'expected_revision': original['management_revision']})
+        self.assertEqual(code, 200, result)
+        # Even a catalog obtained before this deletion cannot override the
+        # freshly read management metadata for the original share alias.
+        public = self.service.onboarding.public(self.service.onboarding.rows[0],
+                                               lightweight=True, targets=original['targets'])
+        self.assertTrue(public['is_deleted'])
+        self.assertFalse(public['can_collect'])
+        self.assertFalse(public['can_retry_collection'])
+        self.assertTrue(all(target['is_deleted'] for target in result['directory']['targets']))
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.publishes, [])
+        self.assertEqual(self.target_path.read_bytes(), self.original_target)
 
     def test_directory_shows_new_identity_before_build_and_does_not_capture(self):
         row = self.start()

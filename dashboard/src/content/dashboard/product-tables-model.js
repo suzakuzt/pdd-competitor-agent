@@ -67,10 +67,11 @@ export function sameDisplayCandidate(a, b) {
 // Folding is presentation only; title alone is insufficient. Original evidence remains intact.
 export function buildTableView(scope, lane, search = '') {
   const catalogRun = scope.shop?.reference_run_id || scope.shop?.latest_run_id;
-  const validCatalogRun = scope.runs.some(row => row.run_id === catalogRun);
+  const catalogSource = scope.runs.find(row => row.run_id === catalogRun), validCatalogRun = Boolean(catalogSource);
+  const catalogComplete = catalogSource?.status === 'complete' && (catalogSource.end_boundary_observed === true || catalogSource.end_boundary_observed === 1);
   const items = lane === 'catalog' ? (validCatalogRun ? scope.observations.filter(row => row.run_id === catalogRun).map(row => ({...row,
     id: `catalog:${scope.shopId}:${row.observation_id}`, shop_id: scope.shopId, lane: 'catalog', source_observation_ids: [row.observation_id], source_run_ids: [row.run_id],
-    first_seen_at: null, last_seen_at: row.observed_at, last_seen_precision: row.observed_at_precision, age_label: '上新列表商品', newness_label: '上新列表商品', reason: '完整参考轮内商品；不按首次发现或今日采集筛选。'
+    run_status:catalogSource.status,run_is_complete:catalogComplete,first_seen_at: null, last_seen_at: row.observed_at, last_seen_precision: row.observed_at_precision, age_label:catalogComplete?'上新列表商品':'部分轮已读商品', newness_label:catalogComplete?'上新列表商品':'部分轮已读商品', reason:catalogComplete?'完整参考轮内商品；不按首次发现或今日采集筛选。':'部分采集轮中已读取并入库的原卡；不代表全店数量，不确认实际上架日期。'
   })) : []) : scope.items.filter(row => row.lane === lane);
   const groups = [];
   const noVerifiedImageConflict = members => new Set(members.filter(row => row.image_content_status === 'verified_local' && row.asset_sha256).map(row => row.asset_sha256)).size <= 1;
@@ -113,8 +114,10 @@ export function buildTableView(scope, lane, search = '') {
   const arrivals = list(scope.arrivals).filter(row => arrivalIds.has(key(row.arrival_item_id ?? row.item_id ?? row.id)));
   const runIds = new Set(distinct([...matchedItems.flatMap(row => row.source_run_ids || [row.run_id]), ...evidenceRows.map(row => row.run_id), ...((lane === 'hot' || lane === 'catalog') ? [catalogRun] : [...list(scope.shop?.baseline_run_ids), scope.shop?.latest_run_id])]));
   const sourceRuns = scope.runs.filter(row => runIds.has(key(row.run_id)));
-  return {shopId: scope.shopId, shop: scope.shop, lane, search: String(search), groups: result, items: matchedItems, originals: originalRows, related: relatedRows, evidenceRows, arrivals, sourceRuns, unfilteredItemCount: items.length};
+  return {shopId: scope.shopId, shop: scope.shop, lane, search: String(search), groups: result, items: matchedItems, originals: originalRows, related: relatedRows, evidenceRows, arrivals, sourceRuns, unfilteredItemCount: items.length,catalogRun,catalogComplete};
 }
+
+export const tableLaneTitle = view => view?.lane === 'catalog' && !view.catalogComplete ? '已采集商品（部分）' : LANE_LABELS[view?.lane];
 
 export function pageGroups(view, page = 0, pageSize = PAGE_SIZE) {
   const size = Number.isInteger(pageSize) && pageSize > 0 ? pageSize : PAGE_SIZE;
@@ -140,6 +143,7 @@ export function productTableSource(queries, component, queryId = component?.quer
 
 export function exportProductTable(view, shop, exportedAt = new Date().toISOString()) {
   return {export_type: 'pdd_product_table_reference', exported_at: exportedAt, shop_id: view.shopId, shop: shop || null, lane: view.lane, search: view.search,
+    ...(view.lane==='catalog'?{coverage:{run_id:view.catalogRun,is_complete:view.catalogComplete,source_card_count:view.unfilteredItemCount,scope:view.catalogComplete?'complete_reference':'partial_observed_cards',full_shop_count_known:view.catalogComplete}}:{}),
     scope: '当前筛选的全部组与全部来源原卡，不限当前页。',
     limitations: ['同店同轮同标题且同图仅折叠展示；同标题不同图不折叠，不确认同 SKU，不相加销量。', '最高单卡销量仅取展示成员的单卡精确销量件数；不跨卡或跨轮累计。', '首次看到不等于真实上架日期；热销参考不代表已核实销量。', '不同清单可以共享原卡，清单数量不可相加。'],
     groups: view.groups.map(group => ({group_id: group.id, grouping_basis: group.groupBasis, highest_single_card_yipin: group.highestSales, member_count: group.candidateCount,

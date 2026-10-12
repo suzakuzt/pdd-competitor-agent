@@ -61,7 +61,7 @@ def main():
         target=stage/relative;target.parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(source,target)
         manifest.append({'source':str(source),'relative':str(relative),'sha256':digest(source),'copy_sha256':digest(target)})
-    for directory,patterns in [('pdd_monitor',('*.py',)),('scripts',('*.py','*.mjs')),('tests',('*.py','*.mjs'))]:
+    for directory,patterns in [('pdd_monitor',('*.py',)),('scripts',('*.py','*.mjs','*.ps1')),('tests',('*.py','*.mjs'))]:
         for pattern in patterns:
             for source in sorted((project/directory).glob(pattern)):copy(source,source.relative_to(project))
     for source in sorted((project/'tests/frontend').glob('*.mjs')):copy(source,source.relative_to(project))
@@ -78,7 +78,7 @@ def main():
     protected += [historical/'snapshot.json',*sorted((historical/'batches').glob('batch_*.json'))]
     protected += sorted((fixture_project/'sources/multishop_B_20261004/batches_v2').glob('batch_*.json'))[:9]
     before={str(p):digest(p) for p in protected}
-    env=dict(os.environ,PYTHONUTF8='1',PYTHONDONTWRITEBYTECODE='1',TMP=str(temporary),TEMP=str(temporary),TMPDIR=str(temporary),PDD_TEST_PROJECT=str(stage),PDD_PACKAGE_TEST_PROJECT=str(stage),PDD_PACKAGE_TEST_TMPDIR=str(temporary))
+    env=dict(os.environ,PYTHONUTF8='1',PYTHONDONTWRITEBYTECODE='1',TMP=str(temporary),TEMP=str(temporary),TMPDIR=str(temporary),PDD_TEST_PROJECT=str(stage),PDD_PACKAGE_TEST_PROJECT=str(stage),PDD_PACKAGE_TEST_TMPDIR=str(temporary),PDD_TEST_PYTHON=str(Path(sys.executable).resolve()))
     env.pop('PYTHONPATH',None)
     python=str(Path(sys.executable).resolve())
     fixtures=output/'SYNTHETIC_INTEGRATION'

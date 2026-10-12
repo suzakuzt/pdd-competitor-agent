@@ -1,6 +1,6 @@
 """One local browser attempt; accepts only durable, validated local job IDs."""
 import argparse
-from contextlib import closing
+from contextlib import closing, ExitStack
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import hashlib
@@ -17,10 +17,28 @@ import zipfile
 from urllib.parse import parse_qs, urlparse
 
 from . import capture_control
-from .collection_service import atomic, stamp, public_probe_url, browser_mode
+from .collection_service import (atomic, stamp, public_probe_url, browser_mode,
+                                 normalize_capture_failure_reason)
 
 
 _JSON_READ_RETRY_DELAYS = (0.05, 0.1, 0.2)
+
+
+def _normalized_failure_result(result):
+    """Keep the validated cause separate from the immutable browser receipt."""
+    if 'reason' not in result or (result.get('reason') is None and result.get('status') == 'complete'):
+        return result
+    normalized = normalize_capture_failure_reason(result['reason'])
+    code = (normalized or {}).get('code', 'browser_failure_reason_invalid')
+    detail = normalized if normalized and normalized.get('message') else (
+        normalize_capture_failure_reason(result.get('reason_detail')))
+    value = {**result, 'reason': code}
+    value.pop('reason_detail', None)
+    if detail and detail.get('code') == code and detail.get('message'):
+        value['reason_detail'] = detail
+    if normalized is None:
+        value['reason_invalid'] = True
+    return value
 
 
 def _read_json_text(path):
@@ -154,8 +172,12 @@ def image_package(project, snapshot_path, captured, output):
     manifest['method'] = 'verified_cache_and_browser_loaded_images'
     manifest['availableCardImageCount'] = len(manifest['items'])
     manifest['items'].sort(key=lambda row: row['viewOrder'])
+    from .image_manifest import serialize_manifest, verify_cache_provenance
+    verify_cache_provenance(manifest, set(entries), entries.__getitem__,
+        snapshot_sha=hashlib.sha256(snapshot_path.read_bytes()).hexdigest())
+    manifest_payload = serialize_manifest(manifest)
     with zipfile.ZipFile(archive, 'x', compression=zipfile.ZIP_STORED) as target:
-        target.writestr('manifest.json', json.dumps(manifest, ensure_ascii=False))
+        target.writestr('manifest.json', manifest_payload)
         for name, content in entries.items():
             target.writestr(name, content)
     atomic(output / 'image_queue.json', queue)
@@ -352,6 +374,9 @@ def _batch_item_payload(directory, item):
 def _persist_sku_batch(project, job, observations, browser_result, directory, workspace):
     """Publish verified products independently, even when later products stop."""
     from .sku_store import prepare_batch_backup, save_capture, validate_card_binding
+    from .backup_policy import shop_release_daily_enabled
+    from .sku_append import prepare_append_protection
+    daily = shop_release_daily_enabled(project)
     expected = {row['observation_id']: row for row in observations}
     batch = browser_result.get('sku_batch') or {}
     summary = {'status': 'partial', 'total': len(expected), 'completed': 0, 'partial': 0,
@@ -384,7 +409,13 @@ def _persist_sku_batch(project, job, observations, browser_result, directory, wo
             validate_card_binding(capture, row)
             if capture.get('status') != status:
                 raise ValueError('SKU completion status conflicts with capture')
-            if backup is None:
+            capture_job = {**job, 'id': job['id'] + '_o' + str(observation_id), 'observation_id': observation_id}
+            if daily:
+                # Every child has its own exact card/pointer protection. The
+                # unchanged historical databases are never copied per batch.
+                item_workspace = workspace / str(observation_id)
+                item_backup = prepare_append_protection(project, item_workspace, capture_job)
+            elif backup is None:
                 try:
                     backup = prepare_batch_backup(project, workspace)
                 except Exception as error:
@@ -394,9 +425,10 @@ def _persist_sku_batch(project, job, observations, browser_result, directory, wo
                     summary['items'].append(entry)
                     batch = {**batch, 'status': 'manual_review', 'reason': 'sku_backup_failed'}
                     break
-            capture_job = {**job, 'id': job['id'] + '_o' + str(observation_id), 'observation_id': observation_id}
             receipt = save_capture(project, capture_job, capture,
-                item.get('images', browser_result.get('images', {})), workspace / str(observation_id), batch_backup=backup)
+                item.get('images', browser_result.get('images', {})),
+                item_workspace / 'publication' if daily else workspace / str(observation_id),
+                batch_backup=item_backup if daily else backup, parallel_prepared=daily)
             entry.update(status=receipt['status'], receipt=receipt)
             summary['completed' if receipt['status'] == 'complete' else 'partial'] += 1
             summary['variant_count'] += receipt['variant_count']
@@ -624,7 +656,38 @@ def work(project, job_id):
     context = {}
     _set_stage(context, 'initializing')
     try:
-        result = _work(project, job_id, context=context)
+        from .project_maintenance import maintenance_lock, MaintenanceBusy
+        if not isinstance(job_id, str) or not re.fullmatch(r'collect_[0-9a-f]{32}', job_id):
+            raise ValueError('Invalid job ID')
+        project = Path(project).resolve()
+        directory = project / 'state/local_collection' / job_id
+        capture_control._no_redirect(project, directory)
+        cancel_path = directory / 'cancel.json'
+        capture_control._no_redirect(project, cancel_path)
+        _set_stage(context, 'waiting_maintenance')
+        atomic(directory / 'progress.json', {'stage': 'waiting_maintenance',
+               'phase': '正在等待备份或保存结束', 'at': stamp()})
+        # Only acquisition is retried. An error after capture begins cannot
+        # rerun _work or create a second browser/capture attempt.
+        with ExitStack() as gate:
+            while True:
+                if cancel_path.exists():
+                    result = {'status': 'cancelled', 'reason': 'cancelled',
+                              'message': '本轮已取消，尚未启动浏览器或读取商品；已有数据保留。',
+                              'website_collection_performed': False}
+                    break
+                try:
+                    gate.enter_context(maintenance_lock(project, blocking=False))
+                except MaintenanceBusy:
+                    time.sleep(0.2)
+                    continue
+                if cancel_path.exists():
+                    result = {'status': 'cancelled', 'reason': 'cancelled',
+                              'message': '本轮已取消，尚未启动浏览器或读取商品；已有数据保留。',
+                              'website_collection_performed': False}
+                else:
+                    result = _work(project, job_id, context=context)
+                break
     except Exception as error:
         if isinstance(error, subprocess.TimeoutExpired):
             result = {'status': 'manual_review', 'reason': 'browser_process_timeout',
@@ -639,14 +702,58 @@ def work(project, job_id):
             result = {'status': 'failed', 'reason': 'local_worker_failed_requires_review',
                       'message': '采集或发布未完成；保留原数据与本轮证据，请复核后重试。'}
         result.update(error_type=type(error).__name__, error_details=_error_details(project, error, context))
+        # The cached packager uses an isolated package namespace. Match its
+        # fixed public code and bounded numeric schema, never exception text.
+        actual, limit, cards = (getattr(error, name, None) for name in
+                               ('actual_bytes', 'limit_bytes', 'snapshot_card_count'))
+        if (context.get('stage') == 'image_validation'
+                and getattr(error, 'code', None) == 'image_manifest_size_requires_review'
+                and all(type(value) is int for value in (actual, limit, cards))
+                and limit == 4 * 1024 * 1024 and limit < actual <= 256 * 1024 * 1024
+                and 0 < cards <= 10_000):
+            result['reason'] = 'image_manifest_size_requires_review'
+            result['error_details']['image_manifest'] = {'actual_bytes': actual,
+                'limit_bytes': limit, 'snapshot_card_count': cards}
+            result['message'] = '主图证据清单超出保存上限；完整封存与原记录保留，商品尚未入库。'
     _finish_stage(context)
     if re.fullmatch(r'capture_[0-9a-f]{32}', context.get('capture_job_id', '')):
         result.setdefault('capture_job_id', context['capture_job_id'])
-    for key in ('stages_seconds', 'parallel_backup_prepared', 'backup_error_type'):
+    for key in ('stages_seconds', 'parallel_backup_prepared', 'backup_error_type', 'capture_lock_released', 'lock_release_requires_review', 'cleanup_error_type'):
         if key in context:
             result[key] = context[key]
-    return {**result, 'execution_mode': 'fixed_program', 'ai_requests': 0,
+    return {**_normalized_failure_result(result), 'execution_mode': 'fixed_program', 'ai_requests': 0,
             'elapsed_seconds': round(max(0.0, time.perf_counter() - started), 3)}
+
+
+def _release_shop_snapshot(project, snapshot, sealed_sha, shop_id, workspace,
+                           capture_job_id, image_archive, image_queue,
+                           directory, image_progress, context):
+    """Select an explicit policy without changing the legacy recovery protocol."""
+    from .backup_policy import shop_release_daily_enabled, incremental_backup_enabled
+    from scripts import release_daily, release_snapshot
+    daily = shop_release_daily_enabled(project)
+    release = release_daily if daily else release_snapshot
+    _set_stage(context, 'release_preparation')
+    atomic(directory / 'progress.json', {'stage': 'release_preparation',
+           'phase': '正在核验本轮封存，准备保存' if daily else '正在备份并预演入库',
+           'release_protocol': 'daily-release-v1' if daily else 'legacy-paired-release',
+           'at': stamp(), **image_progress})
+    options = {'image_archive': image_archive, 'image_queue': image_queue}
+    if not daily:
+        options['incremental_backup'] = incremental_backup_enabled(project)
+    # The fixed worker records a narrow pointer before preparation. A later
+    # explicit save recovery still has to validate the original prepared
+    # receipt, sealed bytes, protocol, journal owner, and database state.
+    atomic(directory / 'release_recovery.json', {
+        'schema_version': 1, 'local_job_id': directory.name, 'shop_id': shop_id,
+        'capture_job_id': capture_job_id, 'snapshot_sha256': sealed_sha,
+        'workspace': str(workspace.resolve()),
+        'protocol': 'daily-release-v1' if daily else 'legacy-paired-release'})
+    release.prepare(project, snapshot, sealed_sha, shop_id, workspace, **options)
+    _set_stage(context, 'release_commit')
+    atomic(directory / 'progress.json', {'stage': 'release_commit',
+           'phase': '正在保存商品数据', 'at': stamp(), **image_progress})
+    return release.apply(workspace, capture_job_id, execute=True)
 
 
 def _work(project, job_id, *, context=None):
@@ -665,6 +772,8 @@ def _work(project, job_id, *, context=None):
                 'message': '此请求只由 Codex 右侧浏览器宿主执行；后台未启动外部浏览器。'}
     directory.mkdir(parents=True, exist_ok=True)
     _set_stage(context, 'scope_validation')
+    atomic(directory / 'progress.json', {'stage': 'scope_validation',
+           'phase': '正在核对本店身份', 'at': stamp()})
     request = {'kind': job['kind'], 'directory': str(directory), 'project': str(project)}
     if job['kind'] == 'probe':
         if job.get('verify_storefront') is True:
@@ -686,8 +795,11 @@ def _work(project, job_id, *, context=None):
         _set_stage(context, 'capture_begin')
         capture_job = capture_control.begin(project, shop_id=job['shop_id'])
         if not capture_job.get('acquired'):
+            if capture_job.get('outcome') == 'maintenance_busy':
+                return {'status': 'manual_review', 'reason': 'maintenance_busy', 'message': capture_job['message']}
             return {'status': 'manual_review', 'reason': 'capture_lock_held', 'message': '已有采集持有独占锁；保留原尝试，请先复核或完成它。'}
         context['capture_job_id'] = capture_job['job_id']
+        context['publication_started'] = False
         request['capture'] = {k: capture_job[k] for k in ('session_directory', 'session_options', 'job_id')}
         request['capture']['session_options'].update(browserName='Google Chrome · 用户正常会话', browserTool='pdd_local_chrome_worker', maxScrollViewports=3)
     elif job['kind'] == 'sku':
@@ -731,18 +843,22 @@ def _work(project, job_id, *, context=None):
     try:
         _set_stage(context, 'request_write')
         if job['kind'] == 'shop':
+            atomic(directory / 'progress.json', {'stage': 'cache_preparation',
+                   'phase': '正在准备主图缓存', 'at': stamp()})
             request.update(browser_image_policy(project))
         atomic(directory / 'request.json', request)
         if job['kind'] == 'sku':
             return _single_sku_pipeline(project, job, request, directory, env,
                                         _sku_workspace(project), context)
         _set_stage(context, 'browser_capture_and_receipt_wait')
+        atomic(directory / 'progress.json', {'stage': 'browser_connect',
+               'phase': '正在连接已登录的 Chrome', 'at': stamp()})
         if job['kind'] == 'shop':
             shop_browser_process = completed = _start_shop_browser(project, directory, env)
         else:
             completed = subprocess.run([str(node), str(project / 'scripts/local_collection.mjs'), str(directory / 'request.json')], cwd=project, env=env, timeout=7500, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         _set_stage(context, 'browser_receipt_read')
-        result = load(directory / 'browser_result.json')
+        result = _normalized_failure_result(load(directory / 'browser_result.json'))
         if job['kind'] == 'probe':
             if request.get('verify_storefront') is True and completed.returncode and result.get('status') == 'complete':
                 return {**result, 'status': 'manual_review', 'reason': 'browser_process_failed',
@@ -751,7 +867,11 @@ def _work(project, job_id, *, context=None):
         if completed.returncode or result['status'] not in ('complete', 'partial'):
             if capture_job:
                 try:
+                    _close_shop_browser(shop_browser_process, directory)
+                    if shop_browser_process is not None and shop_browser_process.poll() is None:
+                        raise ValueError('Browser helper has not stopped')
                     capture_control.abandon(project, capture_job['job_id'], result.get('reason') or 'local_browser_stopped')
+                    result = {**result, 'capture_lock_released': True}
                 except Exception as error:
                     # Preserve the observed login/layout cause even if cleanup needs review.
                     result = {**result, 'lock_release_requires_review': True,
@@ -765,17 +885,67 @@ def _work(project, job_id, *, context=None):
         _set_stage(context, 'session_read')
         session = load(Path(capture_job['session_directory']) / 'session.json')
         if not session.get('snapshot') or not session.get('importReady'):
-            capture_control.abandon(project, capture_job['job_id'], 'local_capture_not_import_ready')
-            return {'status': 'manual_review', 'reason': 'local_capture_not_import_ready', 'message': '本轮未通过封存门槛，批次保留，未写业务库。'}
+            reason = result.get('reason') or 'local_capture_not_import_ready'
+            result = {**result, 'status': 'manual_review', 'reason': reason,
+                      'message': '本轮未通过完整封存门槛，原始批次已保留，未写业务库。'}
+            try:
+                _close_shop_browser(shop_browser_process, directory)
+                if shop_browser_process is not None and shop_browser_process.poll() is None:
+                    raise ValueError('Browser helper has not stopped')
+                capture_control.abandon(project, capture_job['job_id'], reason)
+                return {**result, 'capture_lock_released': True}
+            except Exception as error:
+                return {**result, 'lock_release_requires_review': True,
+                        'cleanup_error_type': type(error).__name__}
         snapshot = Path(capture_job['session_directory']) / session['snapshot']['file']
         _set_stage(context, 'capture_validation')
         gate = capture_control.check(project, snapshot, job['shop_id'])
         _set_stage(context, 'capture_gate_write')
         atomic(directory / 'capture_gate.json', gate)
-        if result['status'] != 'complete' or not gate.get('ready_for_rehearsal') or (directory / 'cancel.json').exists():
-            if result['status'] != 'complete':
-                capture_control.abandon(project, capture_job['job_id'], result.get('reason', 'partial_requires_review'))
-            return {'status': 'manual_review', 'reason': 'capture_gate_requires_review', 'message': '本轮部分覆盖、卡数减少或取消，需复核；原完整参考保留，新批次尚未入库。', 'capture_job_id': capture_job['job_id'], 'gate': gate}
+        partial_capture = (result['status'] != 'complete' or gate.get('verified_status') == 'partial'
+                           or session.get('phase') == 'partial'
+                           or session['snapshot'].get('status') == 'partial')
+        if partial_capture or not gate.get('ready_for_rehearsal') or (directory / 'cancel.json').exists():
+            # A review queue must not reserve the collector indefinitely. End
+            # the exact helper before releasing ownership; a live helper or an
+            # uncertain publication still keeps its lock for investigation.
+            lock_released = False
+            cleanup_error_type = None
+            reason = result.get('reason') or 'partial_requires_review'
+            if partial_capture and reason == 'capture_gate_requires_review':
+                # This reserved reason grants complete-snapshot review only.
+                source_reason = normalize_capture_failure_reason(session.get('lastError'))
+                reason = (source_reason or {}).get('code', 'partial_requires_review')
+                if reason == 'capture_gate_requires_review':
+                    reason = 'partial_requires_review'
+            try:
+                _close_shop_browser(shop_browser_process, directory)
+                if shop_browser_process is not None and shop_browser_process.poll() is None:
+                    raise ValueError('Browser helper has not stopped')
+                if partial_capture:
+                    capture_control.abandon(project, capture_job['job_id'], reason)
+                else:
+                    capture_control.defer_review(project, capture_job['job_id'],
+                                                 'capture_gate_requires_review_before_publication')
+                lock_released = True
+            except Exception as error:
+                cleanup_error_type = type(error).__name__
+            reviewed = {**result, 'status': 'manual_review',
+                        'reason': reason if partial_capture else 'capture_gate_requires_review',
+                        'message': ('本轮采集已停止，原始记录已保留；未完整采集，本轮未入库。' if partial_capture else
+                                    '本轮商品原始记录已封存，保存门槛待复核；本轮尚未入库。'),
+                        'capture_job_id': capture_job['job_id'], 'gate': gate,
+                        'capture_lock_released': lock_released}
+            if partial_capture:
+                reviewed['session'] = deepcopy(session['snapshot'])
+                reviewed['entry_verified'] = False
+                reviewed.pop('coverage_review', None)
+                if (isinstance(reviewed.get('reason_detail'), dict)
+                        and reviewed['reason_detail'].get('code') != reason):
+                    reviewed.pop('reason_detail')
+            if not lock_released:
+                reviewed.update(lock_release_requires_review=True, cleanup_error_type=cleanup_error_type)
+            return reviewed
         _set_stage(context, 'capture_lock_renewal')
         capture_control.renew(project, capture_job['job_id'])
         _set_stage(context, 'image_validation')
@@ -785,20 +955,11 @@ def _work(project, job_id, *, context=None):
         image_progress = {'cards': gate['captured_card_count'],
                           'image_total': image_summary['total'], 'image_saved': image_summary['saved'],
                           'image_missing': image_summary['missing']}
-        sys.path.insert(0, str(project / 'scripts'))
-        from release_snapshot import prepare, apply
         release_workspace = workspace / 'release'
-        _set_stage(context, 'release_preparation')
-        atomic(directory / 'progress.json', {'stage': 'release_preparation',
-               'phase': '正在备份并预演入库', 'at': stamp(), **image_progress})
-        from .backup_policy import incremental_backup_enabled
-        prepare(project, snapshot, session['snapshot']['sha256'], job['shop_id'], release_workspace,
-                image_archive=image_archive, image_queue=image_queue,
-                incremental_backup=incremental_backup_enabled(project))
-        _set_stage(context, 'release_commit')
-        atomic(directory / 'progress.json', {'stage': 'release_commit',
-               'phase': '正在保存商品数据', 'at': stamp(), **image_progress})
-        receipt = apply(release_workspace, capture_job['job_id'], execute=True)
+        context['publication_started'] = True
+        receipt = _release_shop_snapshot(project, snapshot, session['snapshot']['sha256'],
+                job['shop_id'], release_workspace, capture_job['job_id'],
+                image_archive, image_queue, directory, image_progress, context)
         _set_stage(context, 'release_receipt_write')
         atomic(directory / 'release_receipt.json', receipt)
         _set_stage(context, 'image_release_verification')
@@ -810,6 +971,9 @@ def _work(project, job_id, *, context=None):
                      'image_summary': image_summary, 'capture_job_id': capture_job['job_id'], 'receipt': receipt,
                      'website_collection_performed': True, 'entry_verified': result.get('entry_verified') is True,
                      'progress': {'stage': 'release_commit', 'phase': '商品数据已保存', **image_progress}}
+        published['catalogue_change'] = {'count_policy': 'latest_verified_capture',
+            'current_count': gate['captured_card_count'], 'reference_count': gate.get('reference_card_count'),
+            'reference_run_id': gate.get('reference_run_id')}
         if image_summary['missing']:
             published['reason'] = 'images_missing'
         if result.get('image_repair_stopped') is True or result.get('sku_followup_available') is False:
@@ -821,12 +985,23 @@ def _work(project, job_id, *, context=None):
         atomic(directory / 'result.json', published)
         return published
     except Exception:
-        # A sealed complete attempt may be partially published: keep its lock/receipts for review.
+        # Preserve the original exception. A complete, unpublished image-stage
+        # failure can end its journal through the existing strict defer protocol.
+        # Published, unknown or active helper states must keep their lease.
         if capture_job:
             try:
-                capture_control.abandon(project, capture_job['job_id'], 'local_worker_failed_requires_review')
-            except Exception:
-                pass
+                if context.get('stage') == 'image_validation' and context.get('publication_started') is False:
+                    _close_shop_browser(shop_browser_process, directory)
+                    from .collection_recovery import defer_image_review
+                    bound_local = {**job, 'capture_job_id': capture_job['job_id']}
+                    defer_image_review(project, bound_local, capture_job,
+                        worker_stage=context['stage'], publication_started=False)
+                else:
+                    capture_control.abandon(project, capture_job['job_id'], 'local_worker_failed_requires_review')
+                context['capture_lock_released'] = True
+            except Exception as cleanup_error:
+                context['lock_release_requires_review'] = True
+                context['cleanup_error_type'] = type(cleanup_error).__name__
         raise
     finally:
         _finish_stage(context)

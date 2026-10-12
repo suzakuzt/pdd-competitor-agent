@@ -30,11 +30,18 @@ export function verifyStoreIdentity(sourceUrl,actualUrl){
 }
 
 export async function waitForStorefront(browser,{shopName,sourceUrl,cancelled=async()=>false,
- sleep=delay,maxPolls=40,pollMs=500,requireSelected=false}={}){
+ sleep=delay,maxPolls=40,pollMs=500,requireSelected=false,loginWait=false}={}){
  let state;
  for(let i=0;i<maxPolls;i++){
   if(await cancelled())throw new ReviewError('已取消，原数据保留。','cancelled','operator_cancelled');
-  await guard(browser);
+  try{await guard(browser);}catch(error){
+   if(!loginWait||error.status!=='needs_login'||typeof browser.waitForLogin!=='function')throw error;
+   // Keep the original task and page. Authentication alone never proves the
+   // requested shop: all existing storefront checks still run afterwards.
+   await browser.waitForLogin();
+   if(await cancelled())throw new ReviewError('已取消，原数据保留。','cancelled','operator_cancelled');
+   await guard(browser);
+  }
   state=await browser.evaluate(readStorefrontState,{shopName});
   // Do not reject an intermediate short URL before redirect/hydration completes.
   if(state.shopVerified&&state.cards>0&&state.latestPoint){

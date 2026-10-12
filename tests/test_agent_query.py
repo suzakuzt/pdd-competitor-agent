@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 try:
     from pdd_monitor.agent_query import AgentQuery
@@ -169,6 +170,33 @@ class AgentQueryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=HERE) as temp:
             path=Path(temp)/'bad.json';path.write_text('{"queries":{},"invalid":NaN}',encoding='utf-8')
             with self.assertRaises(ValueError):AgentQuery.from_path(path)
+
+    def test_file_reader_hashes_original_bom_bytes_and_indexes_only_agent_queries(self):
+        data=fixture()
+        data['queries']['unused_history']={'rows':[{'payload':'UNUSED_HISTORY_SENTINEL'*4000}]}
+        raw=b'\xef\xbb\xbf'+json.dumps(data,ensure_ascii=False).encode('utf-8')
+        with tempfile.TemporaryDirectory(dir=HERE) as temp:
+            path=Path(temp)/'snapshot.json';path.write_bytes(raw)
+            engine=AgentQuery.from_path(path)
+            result=engine.card('a',1)
+            import hashlib
+            self.assertEqual(result['snapshot']['sha256'],hashlib.sha256(raw).hexdigest())
+            self.assertEqual(result['snapshot']['id'],data['id'])
+            self.assertEqual(result['card']['title'],self.tools.card('a',1)['card']['title'])
+            self.assertNotIn('UNUSED_HISTORY_SENTINEL',json.dumps(result))
+            self.assertFalse(hasattr(engine,'_queries'))
+            self.assertEqual(path.read_bytes(),raw)
+            with patch('pdd_monitor.agent_query.MAX_REVIEWED_SNAPSHOT_BYTES',len(raw)-1):
+                with self.assertRaisesRegex(ValueError,'snapshot exceeds'):
+                    AgentQuery.from_path(path)
+
+    def test_streaming_reader_enforces_budget_even_if_input_grows_after_stat(self):
+        import io
+        from pdd_monitor.agent_query import _HashedSnapshotReader
+        reader=_HashedSnapshotReader(io.BytesIO(b'12345'))
+        with patch('pdd_monitor.agent_query.MAX_REVIEWED_SNAPSHOT_BYTES',4):
+            with self.assertRaisesRegex(ValueError,'snapshot exceeds'):
+                reader.readinto(bytearray(8))
 
 
 

@@ -271,6 +271,12 @@ def _load_snapshots(project):
 
 
 def _attempt(project, receipt):
+    from .protected_state_lock import protected_state_lock as maintenance_lock
+    with maintenance_lock(project, blocking=False):
+        return _attempt_locked(project, receipt)
+
+
+def _attempt_locked(project, receipt):
     value = dict(receipt, attempt_id='heat_attempt_' + uuid.uuid4().hex, attempted_at=_now(),
                  request_attempts=receipt.get('request_attempts', 0), automatic_retry=False)
     path = Path(project) / 'state/artist_heat/attempts' / (value['attempt_id'] + '.json')
@@ -279,6 +285,12 @@ def _attempt(project, receipt):
 
 
 def save_html_snapshot(project, html_bytes, captured_at):
+    from .protected_state_lock import protected_state_lock as maintenance_lock
+    with maintenance_lock(project, blocking=False):
+        return save_html_snapshot_locked(project, html_bytes, captured_at)
+
+
+def save_html_snapshot_locked(project, html_bytes, captured_at):
     """Archive an already obtained response; no network. Replay is idempotent."""
     project = Path(project).resolve()
     parsed = parse_iqiyi_html(html_bytes, captured_at)

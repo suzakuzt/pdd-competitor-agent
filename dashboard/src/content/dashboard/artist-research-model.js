@@ -1,3 +1,4 @@
+import {readableText} from './business-presentation.js';
 export const ARTIST_KIND_LABELS={artist:'娱乐艺人',esports:'电竞称呼',unresolved:'身份待核验称呼',all:'全部类型'};
 export const ARTIST_SOURCE_LABELS={all:'全部入口状态',verified:'有核实入口',pending:'入口待核验'};
 export const ARTIST_FILTERS={search:'',kind:'artist',source:'all'};
@@ -56,5 +57,5 @@ export function artistReviewedSource(queries,component,queryId=component?.queryI
 
 export function evidenceText(value){
  if(value===null||value===undefined||value==='')return '未记录';
- return typeof value==='string'?value:JSON.stringify(value,null,2);
+ return readableText(value,'相关资料已记录，请打开来源查阅。');
 }

@@ -207,7 +207,12 @@ class ReuseTests(unittest.TestCase):
         self.assertFalse(queue['items'][0]['automaticRetryAllowed'])
         with zipfile.ZipFile(self.output / 'images.zip') as target:
             manifest = json.loads(target.read('manifest.json'))
-            self.assertEqual(len(manifest['items'][0]['reviewedRestrictionEvidence']), 1)
+            from pdd_monitor.image_manifest import verify_cache_provenance, resolve_cache_item
+            entries = verify_cache_provenance(manifest, set(target.namelist()), target.read,
+                snapshot_sha=manifest['snapshotSha256'])
+            restored = resolve_cache_item(manifest['items'][0], entries)
+            self.assertEqual(len(restored['reviewedRestrictionEvidence']), 1)
+            self.assertEqual(restored['reviewedRestrictionEvidence'][0], restored['reuseSourceEvidence'][0]['historical_restriction_review'])
         # A future imported cache copy retains the original reviewed source link.
         self.store.import_snapshot(self.project / 'data', self.new, self.output / 'images.zip', self.output / 'image_queue.json')
         candidates, blocked, _, _ = reuse.read_cache(self.project / 'data', self.store)

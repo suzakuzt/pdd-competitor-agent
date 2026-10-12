@@ -9,6 +9,45 @@ from tests.test_daily_warehouse import run, card
 
 
 class WarehouseFocusTests(unittest.TestCase):
+    def test_previous_complete_collection_date_11_vs_9_skips_partial_10(self):
+        old, partial, current = run('old', 9), run('partial', 10, complete=False), run('current', 11)
+        result = self.data([old, partial, current], [card(1, old, 20), card(2, partial, 9999), card(3, current, 35)])
+        item, summary = result['warehouse_focus_items'][0], result['warehouse_focus_summary'][0]
+        self.assertEqual((item['previous_baseline_date'], item['previous_comparison_days']), ('2026-10-09', 2))
+        self.assertEqual(summary['previous_baseline_run_id'], 'old')
+        self.assertEqual(item['previous_delta'], 15)
+        self.assertEqual(item['previous_daily_delta'], 7.5)
+        self.assertAlmostEqual(item['previous_daily_growth_rate'], (35 / 20) ** .5 - 1)
+        self.assertFalse(item['previous_rapid_growth'])
+        self.assertEqual(item['yesterday_status'], 'partial_baseline')
+
+    def test_previous_complete_date_same_day_latest_and_shop_isolation(self):
+        older, latest = run('older', 9), run('latest', 9, hour=2)
+        current, repeat, other = run('current', 11), run('repeat', 11, hour=2), run('other', 10, shop='B')
+        result = self.data([older, latest, current, repeat, other],
+                           [card(1, older, 10), card(2, latest, 20), card(3, current, 30), card(4, repeat, 40), card(5, other, 9999)])
+        item = next(row for row in result['warehouse_focus_items'] if row['shop_id'] == 'A')
+        self.assertEqual(item['previous_baseline_run_id'], 'latest')
+        self.assertEqual(item['previous_delta'], 20)
+        self.assertEqual(item['previous_comparison_days'], 2)
+        alone = next(row for row in result['warehouse_focus_items'] if row['shop_id'] == 'B')
+        self.assertEqual(alone['previous_status'], 'missing_baseline')
+        self.assertIsNone(alone['previous_delta'])
+
+    def test_previous_date_interval_uses_actual_read_times_and_never_window_midpoint(self):
+        older, current = run('older', 9, hour=1), run('current', 11, hour=13)
+        result = self.data([older, current], [card(1, older, 10), card(2, current, 40)])
+        item = result['warehouse_focus_items'][0]
+        self.assertEqual(item['previous_comparison_days'], 2)
+        self.assertEqual(item['previous_interval_days'], 2.5)
+        self.assertEqual(item['previous_daily_delta'], 12)
+        rows = [card(1, older, 10, observed_at=None, observed_at_precision='run_window'),
+                card(2, current, 40, observed_at=None, observed_at_precision='run_window')]
+        item = self.data([older, current], rows)['warehouse_focus_items'][0]
+        self.assertEqual(item['previous_delta'], 30)
+        self.assertIsNone(item['previous_daily_delta'])
+        self.assertFalse(item['previous_rapid_growth'])
+
     def test_comparison_periods_reuse_card_time_validation(self):
         older, yesterday, current = run('older', 3), run('yesterday', 4), run('current', 5)
         rows = [card(1, older, 10), card(2, yesterday, 20), card(3, current, 40)]

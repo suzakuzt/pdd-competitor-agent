@@ -111,6 +111,40 @@ class CollectionTests(unittest.TestCase):
         self.service.tick();self.service.tick()
         self.assertEqual(len(self.calls),1)
 
+    def test_lock_denied_request_displays_only_same_shop_confirmed_recovery(self):
+        recovered=sealed_result({'id':'collect_'+'1'*32,'shop_id':A,'kind':'shop',
+            'status':'complete','dashboard_built':True,'receipt':{'ok':True,'status':'finished',
+            'shop_id':A,'snapshot_status':'complete','new_run':{'status':'complete','cards':2,'image_refs':2}}})
+        denied={'id':'collect_'+'2'*32,'shop_id':A,'kind':'shop','status':'manual_review',
+            'reason':'capture_lock_held','capture_lock_released':True,'recovery_resolved_by':recovered['id']}
+        self.service.state['jobs']=[recovered,denied]
+        self.assertEqual(self.service.status(A)['latest_job']['id'],recovered['id'])
+        self.assertEqual(self.service.status(A)['jobs'][0]['id'],denied['id'])
+        for key,value in (('dashboard_built',False),('status','manual_review'),('shop_id',B),('receipt',{})):
+            with self.subTest(key=key):
+                self.service.state['jobs']=[{**recovered,key:value},denied]
+                self.assertEqual(self.service.status(A)['latest_job']['id'],denied['id'])
+        self.assertEqual(self.calls,[])
+
+    def test_waiting_login_keeps_same_active_job_and_target(self):
+        first = self.service.start({'shop_id': A, 'kind': 'shop'})[1]['job']
+        internal = next(j for j in self.service.state['jobs'] if j['id'] == first['id'])
+        internal['status'] = 'running'
+        directory = self.service.directory / first['id']
+        directory.mkdir(parents=True, exist_ok=True)
+        progress = {'stage': 'waiting_login', 'phase': '等待扫码登录',
+                    'login_wait_seconds': 12, 'login_timeout_seconds': 600}
+        (directory / 'progress.json').write_text(json.dumps(progress), encoding='utf-8')
+        visible = self.service.status(A)['latest_job']
+        self.assertEqual(visible['status'], 'running')
+        self.assertEqual({key: visible['progress'].get(key) for key in progress}, progress)
+        self.assertFalse(visible['progress']['accepted_into_history'])
+        second = self.service.start({'shop_id': A, 'kind': 'shop'})[1]['job']
+        self.assertEqual(first['id'], second['id'])
+        self.assertEqual(second['shop_id'], A)
+        self.assertIsNone(self.service.status(B)['latest_job'])
+        self.assertEqual(self.calls, [])
+
     def test_due_once_and_no_historical_replay(self):
         self.schedule();self.time+=timedelta(minutes=1)
         self.service.tick();self.service.tick()
@@ -429,7 +463,7 @@ class WorkerRequestTests(unittest.TestCase):
             (directory/'browser_result.json').write_text(json.dumps({'status':'needs_login','message':'synthetic login','reason':'login'}),encoding='utf-8')
             prepared={'acquired':True,'job_id':'capture_'+'d'*32,'session_directory':str(project/'sources/capture_synthetic'),'session_options':{'shopName':'SYNTHETIC_ONLY'}}
             resolved={'shop_name':'SYNTHETIC_ONLY','source_url':'https://mobile.yangkeduo.com/mall_page.html?mall_id=1','latest':{'snapshot_bytes':b'NOT_SERIALIZABLE'}}
-            with patch('pdd_monitor.collection_worker.capture_control._resolve_shop',return_value=resolved),patch('pdd_monitor.collection_worker.capture_control.begin',return_value=prepared),patch('pdd_monitor.collection_worker.capture_control.abandon') as abandon,patch('pdd_monitor.collection_worker._start_shop_browser',return_value=SimpleNamespace(returncode=0)),patch('pdd_monitor.collection_worker._close_shop_browser'):
+            with patch('pdd_monitor.collection_worker.capture_control._resolve_shop',return_value=resolved),patch('pdd_monitor.collection_worker.capture_control.begin',return_value=prepared),patch('pdd_monitor.collection_worker.capture_control.abandon') as abandon,patch('pdd_monitor.collection_worker._start_shop_browser',return_value=SimpleNamespace(returncode=0,poll=lambda:0)),patch('pdd_monitor.collection_worker._close_shop_browser'):
                 result=work(project,job_id)
                 self.assertEqual(result['status'],'needs_login');abandon.assert_called_once()
             request=json.loads((directory/'request.json').read_text(encoding='utf-8'))
@@ -438,14 +472,42 @@ class WorkerRequestTests(unittest.TestCase):
 
 
 class FixedWorkerTests(unittest.TestCase):
+    def test_gate_review_stops_exact_helper_before_release_and_never_publishes(self):
+        from pdd_monitor.collection_worker import work
+        for still_live, defer_fails in ((False, False), (True, False), (False, True)):
+            with self.subTest(still_live=still_live, defer_fails=defer_fails), tempfile.TemporaryDirectory() as name:
+                project=Path(name).resolve(); job_id='collect_'+'e'*32
+                directory=project/'state/local_collection'/job_id; directory.mkdir(parents=True)
+                session=project/'sources/capture_synthetic'; session.mkdir(parents=True)
+                (directory.parent/'settings.json').write_text(json.dumps({'jobs':[{'id':job_id,'status':'running','shop_id':A,'kind':'shop'}]}),encoding='utf-8')
+                (directory/'browser_result.json').write_text(json.dumps({'status':'complete'}),encoding='utf-8')
+                (session/'session.json').write_text(json.dumps({'snapshot':{'file':'snapshot.json','sha256':'a'*64},'importReady':True}),encoding='utf-8')
+                prepared={'acquired':True,'job_id':'capture_'+'f'*32,'session_directory':str(session),'session_options':{'shopName':'SYNTHETIC_ONLY'}}
+                resolved={'shop_name':'SYNTHETIC_ONLY','source_url':'https://mobile.yangkeduo.com/mall_page.html?mall_id=1'}
+                events=[]
+                process=SimpleNamespace(returncode=0, poll=lambda: None if still_live else 0)
+                def defer(*args):
+                    self.assertIn('closed',events)
+                    events.append('deferred')
+                    if defer_fails: raise ValueError('SYNTHETIC invalid sealed evidence')
+                gate={'ready_for_rehearsal':False,'captured_card_count':19,'reference_card_count':20,'coverage_drop_requires_review':True}
+                with patch('pdd_monitor.collection_worker.capture_control._resolve_shop',return_value=resolved),patch('pdd_monitor.collection_worker.capture_control.begin',return_value=prepared),patch('pdd_monitor.collection_worker._start_shop_browser',return_value=process),patch('pdd_monitor.collection_worker._close_shop_browser',side_effect=lambda *args: events.append('closed')),patch('pdd_monitor.collection_worker.capture_control.check',return_value=gate),patch('pdd_monitor.collection_worker.capture_control.defer_review',side_effect=defer) as deferred,patch('pdd_monitor.collection_worker.image_package') as images:
+                    result=work(project,job_id)
+                self.assertEqual(result['status'],'manual_review')
+                self.assertEqual(result['reason'],'capture_gate_requires_review')
+                self.assertEqual(result['capture_lock_released'],not still_live and not defer_fails)
+                self.assertEqual(deferred.call_count,0 if still_live else 1)
+                images.assert_not_called()
+                self.assertFalse((project/'data').exists())
+
     def test_timeout_missing_runtime_and_unexpected_errors_have_distinct_safe_reasons(self):
         from pdd_monitor.collection_worker import work
         cases = [(subprocess.TimeoutExpired('synthetic',1),'manual_review','browser_process_timeout'),
                  (FileNotFoundError('DO_NOT_EXPOSE_PRIVATE_PATH'),'failed','local_runtime_or_receipt_missing'),
                  (ValueError('DO_NOT_EXPOSE_PRIVATE_DATA'),'failed','local_worker_failed_requires_review')]
         for error,status,reason in cases:
-            with self.subTest(reason=reason),patch('pdd_monitor.collection_worker._work',side_effect=error),patch('pdd_monitor.collection_worker.time.perf_counter',side_effect=[20,20,23,23]):
-                result=work(Path('.'),'collect_'+'a'*32)
+            with self.subTest(reason=reason),tempfile.TemporaryDirectory(prefix='pdd_worker_failure_SYNTHETIC_') as name,patch('pdd_monitor.collection_worker._work',side_effect=error),patch('pdd_monitor.collection_worker.time.perf_counter',side_effect=[20,20,20,20,23,23]):
+                result=work(Path(name),'collect_'+'a'*32)
             self.assertEqual((result['status'],result['reason']),(status,reason))
             self.assertEqual((result['ai_requests'],result['elapsed_seconds']),(0,3))
             self.assertNotIn('DO_NOT_EXPOSE',json.dumps(result))

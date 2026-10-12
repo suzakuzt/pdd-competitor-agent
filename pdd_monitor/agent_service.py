@@ -1,7 +1,7 @@
 """Bounded local chat search: real model plan, deterministic reviewed evidence.
 
-This service cannot write business records, run SQL/shell from a prompt, browse,
-or publish. Model unavailability is explicit, never a canned successful answer.
+Model plans remain read-only. Explicit user operations can use the separately
+validated fixed-program bridge; no model-generated SQL, shell or browser code.
 """
 from __future__ import annotations
 from copy import deepcopy
@@ -17,6 +17,7 @@ from .agent_query import AgentQuery
 from .agent_provider import configured_planner
 from .agent_local import local_plan
 from .agent_codex import validate_plan
+from .shop_management import require_active_shop
 
 
 def beijing(value):
@@ -50,7 +51,7 @@ def allowed_agent_request(headers, port, *, write=False):
 
 
 class AgentService:
-    def __init__(self, project, planner=None, query_factory=None, local_planner=local_plan):
+    def __init__(self, project, planner=None, query_factory=None, local_planner=local_plan, *, operations=None):
         self.project = Path(project)
         self.planner = planner if planner is not None else configured_planner(self.project)
         self.query_factory = query_factory
@@ -61,6 +62,8 @@ class AgentService:
         self.cached_signature = None
         self.jobs = {}
         self.busy = False
+        self.operations = operations
+        self.business = None
 
     def query(self):
         if self.query_factory:
@@ -76,7 +79,14 @@ class AgentService:
 
     def status(self):
         result = self.planner.status()
-        return {**result, 'service': 'pdd-agent-search', 'capabilities': ['search', 'card', 'new_arrivals', 'trends', 'context'],
+        operations = self.operations.capabilities() if self.operations else {}
+        loop_available = getattr(self.planner, 'supports_agent_runtime', False) is True
+        workspace = getattr(self.business, 'workspace', None)
+        return {**result, **operations, 'service': 'pdd-agent-search', 'capabilities': ['search', 'card', 'new_arrivals', 'trends', 'context'] + (['shop_brief', 'compare_growth'] if loop_available else []) + operations.get('operation_capabilities', []),
+                'agent_framework': 'workspace_agent_v2' if workspace else 'evidence_loop_v1' if loop_available else 'single_plan',
+                'workspace_tools': workspace.capabilities() if workspace else [],
+                'directory_query_available': self.business is not None,
+                'business_dialogue_available': self.business is not None and callable(getattr(self.planner, 'plan_business', None)),
                 'local_search_available': self.local_planner is not None,
                 'website_collection_performed': False}
 
@@ -95,6 +105,9 @@ class AgentService:
         ids = payload.get('last_observation_ids', [])
         if type(ids) is not list or len(ids)>20 or any(type(value) is not int for value in ids) or len(set(ids))!=len(ids):
             raise ValueError('上一答原卡引用格式不正确')
+        # Read only the small management state. A retained/cached snapshot is
+        # historical evidence, not permission to query a removed shop anew.
+        require_active_shop(self.project, shop_id)
         query = self.query()
         query.context(shop_id)  # Validate locally; do not send business context to the model.
         for oid in ids:
@@ -104,6 +117,22 @@ class AgentService:
         return query, shop_id, message.strip(), user_history, list(ids), context
 
     def start(self, payload):
+        if self.business is not None:
+            result = self.business.start(payload)
+            if result is not None:
+                return result
+        if self.operations:
+            # The previous page sends every message using the product-query
+            # envelope and cannot render operation receipts. Give it a normal
+            # readable query result telling the user to refresh, before any
+            # collection is submitted. New operation clients send message only.
+            from .agent_operations import operation_intent
+            if (isinstance(payload, dict) and operation_intent(payload.get('message'))
+                    and ('history' in payload or 'last_observation_ids' in payload)):
+                return self._legacy_operation_notice(payload)
+            operation = self.operations.start(payload)
+            if operation is not None:
+                return operation
         data = self._payload(payload)
         # Known whole-message queries use existing records without credentials,
         # network calls or an additional review/collection workflow.
@@ -125,18 +154,44 @@ class AgentService:
         threading.Thread(target=self._work, args=(request_id,data,plan), daemon=True).start()
         return 202, {'status':'running','request_id':request_id}
 
+    def _legacy_operation_notice(self, payload):
+        if (set(payload) - {'shop_id', 'message', 'history', 'last_observation_ids'}
+                or not isinstance(payload.get('shop_id'), str) or not payload['shop_id']
+                or len(payload['shop_id']) > 100 or len(payload['message']) > 2000):
+            raise ValueError('页面请求无效，请刷新后重新输入。')
+        require_active_shop(self.project, payload['shop_id'])
+        message = '当前页面版本较旧，请按 Ctrl+F5 刷新网页，再发送采集指令。此请求尚未启动采集。'
+        with self.lock:
+            now = time.monotonic()
+            self.jobs = {key: value for key, value in self.jobs.items() if now - value['_created'] < 1800}
+            if len(self.jobs) >= 30:
+                return 409, {'status': 'busy', 'message': '请刷新页面后再发送采集指令。'}
+            request_id = secrets.token_hex(24)
+            self.jobs[request_id] = {'status': 'completed', 'answer': message, 'observation_ids': [],
+                                     'scope': {'shop_id': payload['shop_id'], 'run_ids': []},
+                                     'references': [], 'tool_calls': [], 'website_collection_performed': False,
+                                     'business_data_written': False, '_created': now}
+        return 202, {'status': 'running', 'request_id': request_id}
+
     def result(self, request_id):
         with self.lock:
             value = self.jobs.get(request_id)
             if not value:
+                if self.operations:
+                    code, result = self.operations.result(request_id)
+                    return code, self.business.result(request_id, result) if self.business and code == 200 else result
                 return 404, {'status':'failed','message':'查询记录已过期，请重新发送。'}
-            return 200, deepcopy({k:v for k,v in value.items() if not k.startswith('_')})
+            result = deepcopy({k:v for k,v in value.items() if not k.startswith('_')})
+            return 200, self.business.result(request_id, result) if self.business else result
 
     def _work(self, request_id, data, local_query_plan=None):
         query, shop_id, message, history, ids, context = data
         try:
+            require_active_shop(self.project, shop_id)
             plan = local_query_plan if local_query_plan is not None else self.planner.plan(message, context, history, ids)
+            require_active_shop(self.project, shop_id)
             result = execute_plan(query, shop_id, plan)
+            require_active_shop(self.project, shop_id)
             result['execution_mode'] = 'local' if local_query_plan is not None else 'model'
             result['model_requests'] = 0 if local_query_plan is not None else 1
         except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
@@ -158,7 +213,7 @@ def execute_plan(query, shop_id, plan):
         raise ValueError('模型未返回有效的查询条件，请把问题说得更具体。')
     action = plan['action']
     if type(action) is not str or action not in ('search','card','new_arrivals','trends','context','clarify'):
-        raise ValueError('本入口仅查询已有记录，暂不执行采集、保存或上架。')
+        raise ValueError('查询条件无效；采集请明确完整店名，由本机采集入口执行。')
     if type(plan['answer']) is not str or len(plan['answer'])>800:
         raise ValueError('模型说明过长或格式不正确')
     # Search validates common typed parameters even for non-search actions.

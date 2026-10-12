@@ -1,3 +1,6 @@
+import {duplicateModel,duplicateNotice,newDuplicateResponse} from './shop-duplicate-test-loader.mjs';
+import * as businessPresentation from '../src/content/dashboard/business-presentation.js';
+import * as requestModel from '../src/content/dashboard/collection-request.js';
 import * as skuModel from '../src/content/dashboard/sku-model.js';
 import * as progressModel from '../src/content/dashboard/collection-progress.js';
 import test from 'node:test';
@@ -6,20 +9,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import {pathToFileURL} from 'node:url';
+const shopA='shop_'+'a'.repeat(24),shopB='shop_'+'b'.repeat(24);
 const project=path.resolve(import.meta.dirname,'../..');
 const {loadPrebuiltCompiler}=await import(pathToFileURL(path.join(project,'runtime/data-analytics/1.0.11/scripts/data-app-runtime.mjs')));
 const compiler=await loadPrebuiltCompiler(),source=fs.readFileSync(path.join(project,'dashboard/src/content/dashboard/CollectionControls.jsx'),'utf8');
 const {dataUpdateTime}=await import(pathToFileURL(path.join(project,'dashboard/src/content/dashboard/data-time.js')));
 const text=n=>typeof n==='string'||typeof n==='number'?String(n):Array.isArray(n)?n.map(text).join(''):text(n?.props?.children??'');
 function harness(patch={},options={}){
+ const currentShop=options.shopId||shopA,currentUrl=`/__pdd_collection_status?shop_id=${currentShop}`;
  const data={browser_mode:'local_chrome',schedule:{mode:'daily',times:['08:00'],at:'',enabled:false,revision:1},jobs:[],...patch};
- let cursor=0;const states=[],requests=[],completionEffects=[];let reloads=0;
- const react={useState(initial){const i=cursor++;if(!(i in states))states[i]=i===0?{url:patch.loadedUrl||'/__pdd_collection_status?shop_id=shop-a',value:data}:initial;return [states[i],v=>states[i]=typeof v==='function'?v(states[i]):v];},useRef(initial){const i=cursor++;return states[i]??(states[i]={current:initial});},useEffect(effect,deps){if(deps.length===2)completionEffects.push(effect);}};
+ let cursor=0;const states=[],requests=[],checkRequests=[],completionEffects=[];let reloads=0;
+ const react={useState(initial){const i=cursor++;if(!(i in states))states[i]=i===0?{url:patch.loadedUrl||currentUrl,value:data}:i===3?!options.stale:initial;return [states[i],v=>states[i]=typeof v==='function'?v(states[i]):v];},useRef(initial){const i=cursor++;return states[i]??(states[i]={current:initial?.url?{...initial,fresh:!options.stale}:initial});},useEffect(effect,deps){if(deps.length===3)completionEffects.push(effect);}};
  const jsx=(type,props,key)=>({type,props,key});
- const context={exports:{},module:{exports:{}},require:id=>id.endsWith('collection-progress.js')?progressModel:id.endsWith('sku-model.js')?skuModel:id.endsWith('CollectionControls.jsx')?{SkuDialog:'SkuDialog'}:id==='react'?{__esModule:true,default:react,...react}:id==='react/jsx-runtime'?{jsx,jsxs:jsx}:id==='./data-time.js'?{dataUpdateTime}:{},fetch:async(url,requestOptions)=>{requests.push({url,options:requestOptions});if(options.fetch)return options.fetch(url,requestOptions,data);return {ok:true,json:async()=>requestOptions?.method==='POST'?options.postResult||{message:'已提交程序采集'}:data};},window:{location:{reload(){reloads++;}}},encodeURIComponent,Date,Number,Math,AbortController};
+ const context={exports:{},module:{exports:{}},require:id=>id.endsWith('shop-duplicate-model.js')?duplicateModel:id.endsWith('ShopDuplicateNotice.jsx')?duplicateNotice:id.endsWith('business-presentation.js')?businessPresentation:id.endsWith('collection-request.js')?requestModel:id.endsWith('collection-progress.js')?progressModel:id.endsWith('sku-model.js')?skuModel:id.endsWith('CollectionControls.jsx')?{SkuDialog:'SkuDialog'}:id==='react'?{__esModule:true,default:react,...react}:id==='react/jsx-runtime'?{jsx,jsxs:jsx}:id==='./data-time.js'?{dataUpdateTime}:{},fetch:async(url,requestOptions)=>{if(url==='/__pdd_shop_duplicate_check'){checkRequests.push({url,options:requestOptions});return {ok:true,status:200,json:async()=>newDuplicateResponse()};}requests.push({url,options:requestOptions});if(options.fetch)return options.fetch(url,requestOptions,data);return {ok:true,json:async()=>requestOptions?.method==='POST'?options.postResult||{message:'已提交程序采集'}:data};},window:{location:{href:'http://localhost:8878/?pdd_view=portfolio',assign(){},reload(){reloads++;}}},URL,encodeURIComponent,Date,Number,Math,AbortController};
  context.module.exports=context.exports;vm.runInNewContext(compiler.transform(source,{commonjs:true}),context);
  function collect(node,nodes){if(Array.isArray(node))return node.forEach(n=>collect(n,nodes));if(!node||typeof node!=='object')return;if(typeof node.type==='function')return collect(node.type(node.props),nodes);nodes.push(node);collect(node.props?.children,nodes);}
- return {requests,api:context.exports,get reloads(){return reloads;},update(patch){Object.assign(data,patch);states[0]={url:'/__pdd_collection_status?shop_id=shop-a',value:{...data}};},render(){cursor=0;const nodes=[];collect(context.exports.CollectionControl({shopId:'shop-a',shopName:'合成店',compact:true}),nodes);completionEffects.splice(0).forEach(effect=>effect());return nodes;}};
+ return {requests,checkRequests,api:context.exports,get reloads(){return reloads;},update(patch){Object.assign(data,patch);states[0]={url:currentUrl,value:{...data}};states[3]=true;if(states[4]?.current)states[4].current.fresh=true;},render(){cursor=0;const nodes=[];collect(context.exports.CollectionControl({shopId:currentShop,shopName:'合成店',compact:true}),nodes);completionEffects.splice(0).forEach(effect=>effect());return nodes;}};
 }
 test('one start button and no copy, settings, history or explanatory panel',()=>{
  compiler.parseCss(fs.readFileSync(path.join(project,'dashboard/src/content/dashboard/collection-controls.css'),'utf8'));
@@ -28,7 +33,7 @@ test('one start button and no copy, settings, history or explanatory panel',()=>
 });
 test('available local worker receives exactly one current-shop request',async()=>{
  const h=harness();await h.render().find(n=>n.type==='button').props.onClick();
- const posts=h.requests.filter(r=>r.options?.method==='POST');assert.equal(posts.length,1);assert.equal(posts[0].url,'/__pdd_collection_start');assert.deepEqual(JSON.parse(posts[0].options.body),{shop_id:'shop-a',kind:'shop'});
+ const posts=h.requests.filter(r=>r.options?.method==='POST');assert.equal(posts.length,1);assert.equal(posts[0].url,'/__pdd_collection_start');assert.deepEqual(JSON.parse(posts[0].options.body),{shop_id:shopA,kind:'shop'});
 });
 test('unconnected IAB click reports failure and never creates a pretend-running request',async()=>{
  const h=harness({browser_mode:'codex_iab',local_worker_available:false});await h.render().find(n=>n.type==='button').props.onClick();
@@ -42,6 +47,44 @@ test('running worker awaiting Chrome connection does not claim that collection h
  const nodes=harness({jobs:[{id:'connecting',status:'running',progress:{cards:0,phase:'正在连接你已打开的 Chrome'}}]}).render();
  assert.equal(nodes.find(n=>n.type==='button').props.disabled,true);assert.equal(text(nodes.find(n=>n.type==='button')),'连接 Chrome…');assert.match(text(nodes),/等待 Chrome 连接/);assert.doesNotMatch(text(nodes),/采集中|已读取/);
 });
+test('login wait retains the same job, disables duplicate starts and cancels only that shop job',async()=>{
+ const job={id:'original-login-job',shop_id:shopA,kind:'shop',status:'running',started_at:'2026-10-01T00:00:00Z',progress:{stage:'waiting_login',phase:'等待扫码登录，登录成功后将自动继续采集',login_wait_seconds:64,login_timeout_seconds:600,cards:35,sku_total:10,sku_completed:10,variants:6,total:6}};
+ const h=harness({latest_job:job,jobs:[job]}),nodes=h.render(),start=nodes.find(n=>n.props?.className==='collection-start');
+ assert.equal(text(start),'等待登录…');assert.equal(start.props.disabled,true);
+ assert.match(text(nodes),/等待扫码登录，登录成功后将自动继续采集/);assert.match(text(nodes),/等待已用 1分4秒（最长 10分0秒）/);
+ assert.match(text(nodes),/自动继续原任务、采集原店铺，无需再次点击开始/);
+ assert.doesNotMatch(text(nodes),/采集中|已读取 35|完整 10|100%|完成时间|本店采集完成/);
+ assert.equal(nodes.find(n=>n.props?.role==='progressbar').props['aria-valuenow'],undefined);
+ await start.props.onClick();assert.equal(h.requests.length,0);
+ const cancel=nodes.find(n=>n.type==='button'&&text(n)==='取消采集');assert.equal(cancel.props.disabled,false);
+ await cancel.props.onClick();const posts=h.requests.filter(r=>r.options?.method==='POST');assert.equal(posts.length,1);assert.equal(posts[0].url,'/__pdd_collection_cancel');assert.deepEqual(JSON.parse(posts[0].options.body),{shop_id:shopA,id:'original-login-job'});
+});
+
+test('login success resumes the original job without a second start request or completion announcement',()=>{
+ const job={id:'resuming-login-job',shop_id:shopA,kind:'shop',status:'running',progress:{stage:'waiting_login',login_wait_seconds:42,login_timeout_seconds:600}};
+ const h=harness({latest_job:job,jobs:[job]});h.render();
+ const resumed={...job,progress:{stage:'shop',phase:'正在读取全店商品',cards:20}};h.update({latest_job:resumed,jobs:[resumed]});const nodes=h.render();
+ assert.equal(text(nodes.find(n=>n.props?.className==='collection-start')),'采集中…');assert.equal(nodes.find(n=>n.props?.className==='collection-start').props.disabled,true);
+ assert.match(text(nodes),/已读取 20 张/);assert.doesNotMatch(text(nodes),/等待登录|等待扫码|本店采集完成/);assert.equal(h.requests.length,0);
+ const view=h.api.collectionView({browser_mode:'local_chrome',jobs:[resumed]});assert.equal(view.active.id,job.id);assert.equal(view.complete,false);
+});
+
+test('unknown login timing remains unknown and cancellation no longer promises automatic continuation',()=>{
+ const job={id:'unknown-login-time',shop_id:shopA,kind:'shop',status:'running',started_at:'2026-10-01T00:00:00Z',progress:{stage:'waiting_login'}};
+ assert.match(text(harness({jobs:[job]}).render()),/等待已用 待记录/);
+ const nodes=harness({jobs:[{...job,cancel_requested:true}]}).render();
+ assert.match(text(nodes),/已请求停止采集，正在结束登录等待/);assert.doesNotMatch(text(nodes),/将自动继续|登录成功后/);
+ assert.equal(nodes.find(n=>n.type==='button'&&text(n)==='正在取消…').props.disabled,true);
+});
+
+test('login timeout is a terminal failure with explicit restart advice and no wait progress',()=>{
+ const job={id:'expired-login-job',shop_id:shopA,kind:'shop',status:'needs_login',reason:'login_wait_timeout',ended_at:'2026-10-08T02:00:00Z',progress:{stage:'waiting_login',login_wait_seconds:600,login_timeout_seconds:600}};
+ const nodes=harness({latest_job:job,jobs:[job]}).render();
+ assert.match(text(nodes),/等待扫码登录已超时，本次任务已停止重试/);assert.match(text(nodes),/不会自动继续/);assert.match(text(nodes),/在原 Chrome 完成登录后，可重新开始采集/);
+ assert.equal(text(nodes.find(n=>n.type==='button')),'开始采集');assert.equal(nodes.find(n=>n.type==='button').props.disabled,false);
+ assert.equal(nodes.some(n=>n.props?.role==='progressbar'),false);assert.doesNotMatch(text(nodes),/等待已用|本店采集完成|登录成功后将自动继续/);
+});
+
 test('unknown evidence and unclosed attempt both block duplicate runs',()=>{
  for(const flag of ['host_status_unavailable','host_attempt_open']){
   const nodes=harness({jobs:[{id:'blocked',status:'manual_review',[flag]:true}]}).render();assert.equal(nodes.find(n=>n.type==='button').props.disabled,true);assert.match(text(nodes),/采集异常/);
@@ -49,7 +92,7 @@ test('unknown evidence and unclosed attempt both block duplicate runs',()=>{
  }
 });
 test('stale other-shop response cannot enable the start button',()=>{
- const nodes=harness({loadedUrl:'/__pdd_collection_status?shop_id=shop-b'}).render();assert.equal(nodes.find(n=>n.type==='button').props.disabled,true);assert.match(text(nodes),/连接中/);
+ const nodes=harness({loadedUrl:'/__pdd_collection_status?shop_id=shop-b'}).render();assert.equal(nodes.find(n=>n.type==='button').props.disabled,true);assert.match(text(nodes),/正在核对本店采集状态/);
 });
 
 test('recovery requires a terminal current-mode failure and does not appear for historical IAB login',()=>{
@@ -64,7 +107,7 @@ test('replacement submits current shop, entered URL and revision in one request'
  const h=harness({entry:{revision:4},jobs:[{id:'failed',status:'needs_url',reason:'zero_products'}]});
  h.render().find(n=>n.type==='input').props.onChange({target:{value:' https://mobile.yangkeduo.com/mall_page.html?ps=SYNTHETIC '}});
  const nodes=h.render();assert.equal(nodes.find(n=>n.props?.type==='submit').props.disabled,false);nodes.find(n=>n.type==='form').props.onSubmit({preventDefault(){}});await new Promise(resolve=>setImmediate(resolve));
- const posts=h.requests.filter(r=>r.options?.method==='POST');assert.equal(posts.length,1);assert.deepEqual(JSON.parse(posts[0].options.body),{shop_id:'shop-a',kind:'shop',entry_url:'https://mobile.yangkeduo.com/mall_page.html?ps=SYNTHETIC',entry_revision:4});
+ const posts=h.requests.filter(r=>r.options?.method==='POST');assert.equal(posts.length,1);assert.deepEqual(JSON.parse(posts[0].options.body),{shop_id:shopA,kind:'shop',entry_url:'https://mobile.yangkeduo.com/mall_page.html?ps=SYNTHETIC',entry_revision:4});
 });
 
 test('HTTP rejection preserves recovery input and reports backend message',async()=>{
@@ -82,16 +125,16 @@ test('website login reuses the same entry without requesting a new link, even wi
   const h=harness({recovery_required:true,recovery_reason:'login_required',entry:{revision:4},jobs:[{id:'login',browser_mode:'local_chrome',...job}]}),nodes=h.render();
   assert.match(text(nodes),/在原 Chrome 登录拼多多/);assert.match(text(nodes),/登录状态由 Chrome 自动保存/);assert.doesNotMatch(text(nodes),/允许本机采集连接|更新链接|粘贴|专用/);
   assert.equal(nodes.some(n=>n.type==='input'||n.type==='form'),false);assert.equal(nodes.filter(n=>n.type==='button').length,1);assert.equal(nodes.find(n=>n.type==='button').props.disabled,false);
-  await nodes.find(n=>n.type==='button').props.onClick();const posts=h.requests.filter(r=>r.options?.method==='POST');assert.equal(posts.length,1);assert.deepEqual(JSON.parse(posts[0].options.body),{shop_id:'shop-a',kind:'shop'});
+  await nodes.find(n=>n.type==='button').props.onClick();const posts=h.requests.filter(r=>r.options?.method==='POST');assert.equal(posts.length,1);assert.deepEqual(JSON.parse(posts[0].options.body),{shop_id:shopA,kind:'shop'});
  }
 });
 
 test('Chrome connection permission is distinct from login and URL recovery and remains retryable',async()=>{
  for(const job of [{status:'needs_browser'},{status:'connection_required'},{status:'failed',recovery_reason:'connection_required'}]){
   const h=harness({local_worker_available:false,recovery_required:true,jobs:[{id:'connection',browser_mode:'local_chrome',...job}]}),nodes=h.render();
-  assert.match(text(nodes),/请在 Chrome 允许本机采集连接，再点开始采集/);assert.match(text(nodes),/拼多多登录由原 Chrome 保留/);assert.match(text(nodes),/chrome:\/\/inspect\/#remote-debugging/);assert.doesNotMatch(text(nodes),/完成登录|更新链接|专用/);
+  assert.match(text(nodes),/请在 Chrome 允许本机采集连接，再点开始采集/);assert.match(text(nodes),/拼多多登录由原 Chrome 保留/);assert.match(text(nodes),/在 Chrome 中检查远程调试连接设置/);assert.doesNotMatch(text(nodes),/完成登录|更新链接|专用/);
   assert.equal(nodes.some(n=>n.type==='input'||n.type==='a'),false);assert.equal(nodes.filter(n=>n.type==='button').length,1);assert.equal(nodes.find(n=>n.type==='button').props.disabled,false);
-  await nodes.find(n=>n.type==='button').props.onClick();const posts=h.requests.filter(r=>r.options?.method==='POST');assert.equal(posts.length,1);assert.deepEqual(JSON.parse(posts[0].options.body),{shop_id:'shop-a',kind:'shop'});
+  await nodes.find(n=>n.type==='button').props.onClick();const posts=h.requests.filter(r=>r.options?.method==='POST');assert.equal(posts.length,1);assert.deepEqual(JSON.parse(posts[0].options.body),{shop_id:shopA,kind:'shop'});
  }
 });
 
@@ -109,8 +152,10 @@ test('published data stage is distinct from scraping and shows elapsed time',()=
 });
 
 test('a failed dashboard publish is visible without pretending that new data is displayed',()=>{
- const nodes=harness({jobs:[{status:'complete',reason:'dashboard_build_failed',dashboard_built:false}]}).render();
- assert.match(text(nodes),/数据已入库，数据舱更新失败/);assert.doesNotMatch(text(nodes),/采集完成|查看最新数据/);
+ const job={id:'publish-failed',shop_id:shopA,status:'complete',reason:'dashboard_build_failed',dashboard_built:false},h=harness({latest_job:job,jobs:[job]}),nodes=h.render();
+ assert.match(text(nodes),/商品和主图已保存，当时页面更新失败/);assert.match(text(nodes),/本次数据发布未完成/);
+ assert.match(text(nodes),/刷新网页核对最新数据，无需重新采集/);assert.doesNotMatch(text(nodes),/采集完成|查看最新数据/);
+ assert.equal(h.api.collectionCompletion(job,shopA),null);assert.equal(nodes.some(n=>n.props?.className?.startsWith('collection-completion')),false);assert.equal(h.reloads,0);assert.equal(h.requests.length,0);
 });
 
 test('release stages name the current work in label button and aria while preserving confirmed images',()=>{
@@ -133,11 +178,12 @@ test('release stages name the current work in label button and aria while preser
 test('a held collection lock exposes an actionable reason and accessible details, not only a hover title',()=>{
  const job={id:'collect_634778562f1041c58c382e52a496f6eb',status:'manual_review',reason:'capture_lock_held',message:'raw private error',ended_at:'2026-10-06T12:40:00Z'};
  const h=harness({latest_job:job,jobs:[job]}),nodes=h.render();
- assert.match(text(nodes.find(n=>n.props?.role==='alert')),/上次采集尚未释放，暂时不能启动/);
+ assert.match(text(nodes.find(n=>n.props?.role==='alert')),/本次请求因采集资源被占用而未启动/);
  const details=nodes.find(n=>n.type==='details'&&n.props.className==='collection-failure-details');assert.ok(details);
- assert.match(text(details),/查看原因与处理方式/);assert.match(text(details),/独占锁仍被占用/);assert.match(text(details),/连续重试不会解除占用/);
- assert.match(text(details),/collect_634778562f1041c58c382e52a496f6eb/);assert.match(text(details),/2026-10-06 20:40/);assert.match(text(details),/capture_lock_held/);
- assert.doesNotMatch(text(nodes),/采集未完成，请重试或查看异常|raw private error|采集完成/);
+ assert.match(text(details),/查看原因与处理方式/);assert.match(text(details),/本次请求当时未取得采集权限/);assert.match(text(details),/当前占用归属请以最新状态为准/);
+ assert.match(text(details),/刷新核对当前采集资源/);assert.match(text(details),/若被其他店铺占用，请到占用店铺处理/);assert.match(text(details),/连续重试不会解除占用/);
+ assert.match(text(details),/2026-10-06 20:40/);assert.match(text(details),/任务状态待检查/);
+ assert.doesNotMatch(text(nodes),/独占锁仍被占用|采集未完成，请重试或查看异常|raw private error|采集完成|collect_634778562f1041c58c382e52a496f6eb|capture_lock_held/);
  assert.equal(nodes.find(n=>n.props?.role==='alert').props.title,undefined);assert.equal(h.requests.length,0);
 });
 
@@ -150,7 +196,7 @@ test('an explicit permission failure is distinct from an unknown local worker fa
 
 test('unknown failures retain a supportable task reference without rendering unreviewed exception content',()=>{
  const nodes=harness({jobs:[{id:'collect_unknown',status:'failed',reason:'https://private.example/?token=secret',message:'Traceback raw-secret',error_type:'raw-secret'}]}).render();
- assert.match(text(nodes),/具体原因尚未确认/);assert.match(text(nodes),/collect_unknown/);assert.doesNotMatch(text(nodes),/private\.example|token=secret|raw-secret|采集完成/);
+ assert.match(text(nodes),/具体原因尚未确认/);assert.doesNotMatch(text(nodes),/collect_unknown/);assert.doesNotMatch(text(nodes),/private\.example|token=secret|raw-secret|采集完成/);
 });
 
 test('unclosed attempts provide details while continuing to block new starts',()=>{
@@ -170,21 +216,21 @@ test('SKU validation is shown as saving verification instead of more browser rea
 
 test('pending IAB is not collection progress and shop identity remounts all local input state',()=>{
  const h=harness({browser_mode:'codex_iab',jobs:[{status:'awaiting_host'}]});assert.doesNotMatch(text(h.render()),/采集中|已读取|正在校验/);
- assert.equal(h.api.CollectionControl({shopId:'shop-a'}).key,'shop-a');assert.equal(h.api.CollectionControl({shopId:'shop-b'}).key,'shop-b');
+ assert.equal(h.api.CollectionControl({shopId:shopA}).key,shopA);assert.equal(h.api.CollectionControl({shopId:shopB}).key,shopB);
 });
 
 test('double click submits once and a queued recovery clears the stale form without pretending it is running',async()=>{
- let release;const queued={id:'new-job',status:'queued',browser_mode:'local_chrome'};
+ let release;const queued={id:'new-job',shop_id:shopA,kind:'shop',status:'queued',browser_mode:'local_chrome'};
  const h=harness({jobs:[{id:'old-job',status:'needs_url',reason:'entry_unavailable'}]},{fetch:async(url,options,data)=>{
   if(options?.method==='POST'){await new Promise(resolve=>release=resolve);data.jobs=[queued,...data.jobs];data.latest_job=queued;data.recovery_required=false;return {ok:true,json:async()=>({job:queued})};}
   return {ok:true,json:async()=>data};
  }});
  h.render().find(n=>n.type==='input').props.onChange({target:{value:'https://mobile.yangkeduo.com/mall_page.html?ps=SYNTHETIC'}});
- const form=h.render().find(n=>n.type==='form');form.props.onSubmit({preventDefault(){}});form.props.onSubmit({preventDefault(){}});assert.equal(h.requests.filter(r=>r.options?.method==='POST').length,1);
+ const form=h.render().find(n=>n.type==='form');form.props.onSubmit({preventDefault(){}});form.props.onSubmit({preventDefault(){}});await new Promise(resolve=>setImmediate(resolve));assert.equal(h.requests.filter(r=>r.options?.method==='POST').length,1);
  release();await new Promise(resolve=>setImmediate(resolve));const nodes=h.render();assert.equal(nodes.some(n=>n.type==='input'),false);assert.match(text(nodes),/等待采集器启动/);assert.doesNotMatch(text(nodes),/采集中/);assert.equal(nodes.find(n=>n.props?.className==='collection-start').props.disabled,true);
 });
 
-const completedJob=(patch={})=>({id:'completed-current',shop_id:'shop-a',kind:'shop',browser_mode:'local_chrome',status:'complete',dashboard_built:true,ended_at:'2026-10-06T03:23:59Z',progress:{cards:512},receipt:{ok:true,status:'finished',shop_id:'shop-a',run_id:'run_synthetic',snapshot_status:'complete',new_run:{status:'complete',cards:512,image_refs:patch.image_summary?.saved??512,observed_to:'2026-10-06T03:21:25Z'}},...patch});
+const completedJob=(patch={})=>({id:'completed-current',shop_id:shopA,kind:'shop',browser_mode:'local_chrome',status:'complete',dashboard_built:true,ended_at:'2026-10-06T03:23:59Z',progress:{cards:512},receipt:{ok:true,status:'finished',shop_id:shopA,run_id:'run_synthetic',snapshot_status:'complete',new_run:{status:'complete',cards:512,image_refs:patch.image_summary?.saved??512,observed_to:'2026-10-06T03:21:25Z'}},...patch});
 test('existing completed task is a quiet summary with imported count and completion minute, distinct from observation time',()=>{
  const h=harness({jobs:[completedJob()]}),nodes=h.render();h.render();
  assert.match(text(nodes),/最近一次采集已完成/);assert.match(text(nodes),/本店 512 张商品/);assert.match(text(nodes),/完成时间：2026-10-06 11:23（北京时间）/);
@@ -214,10 +260,10 @@ test('observing a running task then successful publication produces one persiste
  const job=completedJob(),h=harness({jobs:[{...job,status:'running',dashboard_built:false}]});
  h.render();h.update({jobs:[job]});h.render();const nodes=h.render();
  assert.match(text(nodes),/本店采集完成，数据已更新/);assert.equal(nodes.find(n=>n.props?.className==='collection-completion collection-completion-new').props.role,'status');
- const tracker={shopId:'shop-a',pending:new Set([job.id]),delivered:new Set()};
- assert.equal(h.api.collectionCompletionEvent(tracker,{latest:job},'shop-a').id,job.id);
- assert.equal(h.api.collectionCompletionEvent(tracker,{latest:job},'shop-a'),null);
- tracker.pending.add(job.id);assert.equal(h.api.collectionCompletionEvent(tracker,{latest:job},'shop-a'),null);
+ const tracker={shopId:shopA,pending:new Set([job.id]),delivered:new Set()};
+ assert.equal(h.api.collectionCompletionEvent(tracker,{latest:job},shopA).id,job.id);
+ assert.equal(h.api.collectionCompletionEvent(tracker,{latest:job},shopA),null);
+ tracker.pending.add(job.id);assert.equal(h.api.collectionCompletionEvent(tracker,{latest:job},shopA),null);
 });
 
 test('fast start response completed before the next poll still announces this submitted task',async()=>{
@@ -230,22 +276,22 @@ test('fast start response completed before the next poll still announces this su
 });
 
 test('switching shops or mounting an already completed task never invents a completion event',()=>{
- const h=harness(),job=completedJob(),tracker={shopId:'shop-a',pending:new Set([job.id]),delivered:new Set()};
- assert.equal(h.api.collectionCompletionEvent(tracker,{latest:{...job,shop_id:'shop-b'}},'shop-b'),null);
- assert.equal(h.api.collectionCompletionEvent(tracker,{latest:job},'shop-a'),null);
- assert.equal(h.api.collectionCompletion({...job,shop_id:'shop-b'},'shop-a'),null);
+ const h=harness(),job=completedJob(),tracker={shopId:shopA,pending:new Set([job.id]),delivered:new Set()};
+ assert.equal(h.api.collectionCompletionEvent(tracker,{latest:{...job,shop_id:shopB}},shopB),null);
+ assert.equal(h.api.collectionCompletionEvent(tracker,{latest:job},shopA),null);
+ assert.equal(h.api.collectionCompletion({...job,shop_id:shopB},shopA),null);
 });
 
 test('partial, failed, cancelled and unpublished outcomes cannot produce success notices',()=>{
  const h=harness();
  for(const patch of [{status:'partial'},{status:'failed'},{status:'cancelled'},{status:'manual_review'},{dashboard_built:false},{dashboard_built:undefined},{reason:'dashboard_build_failed'}]){
-  const job=completedJob(patch),tracker={shopId:'shop-a',pending:new Set([job.id]),delivered:new Set()};
-  assert.equal(h.api.collectionCompletionEvent(tracker,{latest:job},'shop-a'),null);assert.equal(h.api.collectionCompletion(job,'shop-a'),null);
+  const job=completedJob(patch),tracker={shopId:shopA,pending:new Set([job.id]),delivered:new Set()};
+  assert.equal(h.api.collectionCompletionEvent(tracker,{latest:job},shopA),null);assert.equal(h.api.collectionCompletion(job,shopA),null);
   const nodes=harness({jobs:[job]}).render();assert.doesNotMatch(text(nodes),/本店采集完成，数据已更新|最近一次采集已完成|查看最新数据/);
  }
 });
 
-const standaloneBatch=(patch={})=>({id:'standalone-batch',shop_id:'shop-a',kind:'sku_batch',browser_mode:'local_chrome',status:'running',created_at:'2026-10-06T04:00:00Z',started_at:'2026-10-06T04:00:01Z',progress:{stage:'sku',sku_total:248,sku_completed:4,sku_partial:1,sku_failed:1,sku_remaining:242},...patch});
+const standaloneBatch=(patch={})=>({id:'standalone-batch',shop_id:shopA,kind:'sku_batch',browser_mode:'local_chrome',status:'running',created_at:'2026-10-06T04:00:00Z',started_at:'2026-10-06T04:00:01Z',progress:{stage:'sku',sku_total:248,sku_completed:4,sku_partial:1,sku_failed:1,sku_remaining:242},...patch});
 
 test('independent running batch supersedes older shop summary without claiming a new shop import',()=>{
  const batch=standaloneBatch(),h=harness({latest_job:completedJob({created_at:'2026-10-06T02:00:00Z'}),latest_sku_batch_job:batch,jobs:[batch]});
@@ -257,8 +303,8 @@ test('independent SKU batch completion announces once without a dashboard build 
  const running=standaloneBatch({id:'batch-announce'}),done={...running,status:'complete',ended_at:'2026-10-06T05:00:00Z',sku_summary:{status:'complete',total:248,completed:248,partial:0,failed:0,remaining:0,scope_total:250,already_complete:2,source_run_id:'synthetic-run'}};
  const h=harness({latest_job:completedJob({created_at:'2026-10-06T02:00:00Z'}),latest_sku_batch_job:running,jobs:[running]});h.render();h.update({latest_sku_batch_job:done,jobs:[done]});h.render();const nodes=h.render();
  assert.match(text(nodes),/SKU 采集完成/);assert.match(text(nodes),/本轮 SKU 完整 248 \/ 248 个商品 · 已有完整 2 · 全部有销量 250/);assert.match(text(nodes),/本轮规格采集 · 结束时间：2026-10-06 13:00/);assert.doesNotMatch(text(nodes),/全店数据已更新|本店 248|尚未确认数据舱/);
- const banner=nodes.find(n=>n.props?.className==='collection-completion collection-completion-new');assert.equal(banner.props.role,'status');assert.ok(h.api.collectionCompletion(done,'shop-a'));
- const tracker={shopId:'shop-a',pending:new Set([done.id]),delivered:new Set()};assert.equal(h.api.collectionCompletionEvent(tracker,{latest:done},'shop-a').id,done.id);assert.equal(h.api.collectionCompletionEvent(tracker,{latest:done},'shop-a'),null);
+ const banner=nodes.find(n=>n.props?.className==='collection-completion collection-completion-new');assert.equal(banner.props.role,'status');assert.ok(h.api.collectionCompletion(done,shopA));
+ const tracker={shopId:shopA,pending:new Set([done.id]),delivered:new Set()};assert.equal(h.api.collectionCompletionEvent(tracker,{latest:done},shopA).id,done.id);assert.equal(h.api.collectionCompletionEvent(tracker,{latest:done},shopA),null);
 });
 
 test('already ended batch partial or stopped result is quiet collapsed history with no active prompt',()=>{
@@ -287,7 +333,10 @@ test('stop SKU sends the exact running batch id once and keeps start disabled un
   return {ok:true,json:async()=>data};
  }});
  const stop=h.render().find(n=>n.type==='button'&&text(n)==='停止 SKU');const first=stop.props.onClick(),second=stop.props.onClick();await Promise.all([first,second]);
- const posts=h.requests.filter(r=>r.options?.method==='POST');assert.equal(posts.length,1);assert.equal(posts[0].url,'/__pdd_collection_cancel');assert.deepEqual(JSON.parse(posts[0].options.body),{shop_id:'shop-a',id:batch.id});
+ const posts=h.requests.filter(r=>r.options?.method==='POST');assert.equal(posts.length,1);assert.equal(posts[0].url,'/__pdd_collection_cancel');assert.deepEqual(JSON.parse(posts[0].options.body),{shop_id:shopA,id:batch.id});
+ // The cancellation acknowledgement has no job receipt; only a fresh scoped
+ // status read can confirm that the original batch is stopping.
+ h.update({latest_sku_batch_job:{...batch,cancel_requested:true},jobs:[{...batch,cancel_requested:true}]});
  const nodes=h.render();assert.match(text(nodes),/已请求停止 SKU，正在保存已读取规格/);assert.equal(nodes.find(n=>n.props?.className==='collection-start').props.disabled,true);assert.equal(nodes.find(n=>n.type==='button'&&text(n)==='正在停止 SKU…').props.disabled,true);
 });
 
@@ -311,7 +360,7 @@ test('one hundred percent with failed products stays labelled traversal and uses
 });
 
 test('top control identifies a single SKU job and preserves exact list, pagination or direct-open phase',()=>{
- const job={id:'single-top',kind:'sku',shop_id:'shop-a',observation_id:12,status:'running'};
+ const job={id:'single-top',kind:'sku',shop_id:shopA,observation_id:12,status:'running'};
  for(const phase of ['在本店列表定位商品，核对标题和主图','正在翻页定位商品 · 第 3 次','直接打开已核实商品链接','逐项读取 SKU 价格和图片']){
   const nodes=harness({jobs:[{...job,progress:{phase}}]}).render();assert.match(text(nodes),new RegExp(`单品 SKU · ${phase}`));assert.equal(text(nodes.find(n=>n.props?.className==='collection-start')),'SKU 采集中…');assert.doesNotMatch(text(nodes),/全店数据已入库|采集本店|已读取 \d+ 张/);
  }
@@ -319,7 +368,7 @@ test('top control identifies a single SKU job and preserves exact list, paginati
 });
 
 test('image repair and verification have distinct honest progress and concise image counts',()=>{
- const job={id:'images-live',shop_id:'shop-a',kind:'shop',status:'running',progress:{stage:'images',image_total:100,image_saved:80,image_missing:20,image_attempted:95}};
+ const job={id:'images-live',shop_id:shopA,kind:'shop',status:'running',progress:{stage:'images',image_total:100,image_saved:80,image_missing:20,image_attempted:95}};
  const nodes=harness({jobs:[job]}).render();assert.equal(text(nodes.find(n=>n.props?.className==='collection-start')),'正在补图…');assert.match(text(nodes),/正在核对并补齐商品图片/);assert.match(text(nodes),/图片已齐 80 \/ 100 · 待补 20/);assert.equal(nodes.find(n=>n.props?.role==='progressbar').props['aria-valuenow'],80);assert.doesNotMatch(text(nodes),/采集完成|预计|剩余.*分钟/);
  const verifying=harness({jobs:[{...job,progress:{...job.progress,stage:'image_validation'}}]}).render();assert.equal(text(verifying.find(n=>n.props?.className==='collection-start')),'图片校验中…');assert.equal(verifying.find(n=>n.props?.role==='progressbar').props['aria-valuenow'],undefined);assert.match(text(verifying),/正在核对图片缓存和本轮主图/);assert.match(text(verifying),/待补 20/);
 });
@@ -343,9 +392,9 @@ test('a newer published recovery keeps 15 missing images visible and supersedes 
 test('missing-image updates require a published receipt and cannot disguise an unpublished or stopped job',()=>{
  const h=harness(),base=completedJob({status:'partial',image_summary:{total:512,saved:510,missing:2,status:'partial'}});
  for(const patch of [{receipt:null},{dashboard_built:false},{status:'cancelled'},{status:'failed'},{reason:'dashboard_build_failed'}]){
-  const job={...base,...patch};assert.equal(h.api.collectionCompletion(job,'shop-a'),null);assert.doesNotMatch(text(harness({jobs:[job]}).render()),/商品数据已更新|本店采集完成|最近一次采集已完成|查看最新数据/);
+  const job={...base,...patch};assert.equal(h.api.collectionCompletion(job,shopA),null);assert.doesNotMatch(text(harness({jobs:[job]}).render()),/商品数据已更新|本店采集完成|最近一次采集已完成|查看最新数据/);
  }
- const valid=h.api.collectionCompletion(base,'shop-a');assert.equal(valid.imageSummary.missing,2);
+ const valid=h.api.collectionCompletion(base,shopA);assert.equal(valid.imageSummary.missing,2);
  const unknown=harness({jobs:[completedJob({image_summary:{total:512,saved:512,missing:1,status:'complete'}})]}).render();assert.match(text(unknown),/图片完整性待核验/);assert.doesNotMatch(text(unknown),/最近一次采集已完成|本店采集完成/);
  const wrongScope=harness({jobs:[completedJob({image_summary:{total:500,saved:500,missing:0,status:'complete'}})]}).render();assert.match(text(wrongScope),/图片完整性待核验/);assert.doesNotMatch(text(wrongScope),/最近一次采集已完成|本店采集完成|图片已齐 500/);
  const done=harness({jobs:[completedJob({image_summary:{total:512,saved:512,missing:0,status:'complete'}})]}).render();assert.match(text(done),/最近一次采集已完成/);assert.match(text(done),/图片已齐 512 \/ 512 · 待补 0/);assert.equal(text(done.find(n=>n.props?.className==='collection-completion-mark')),'✓');
@@ -365,8 +414,34 @@ test('a separately verified image recovery confirms shop coverage independently 
  const images={total:554,saved:554,missing:0,status:'complete'};
  const job=completedJob({receipt:{...completedJob().receipt,new_run:{status:'complete',cards:554,image_refs:416}},
   image_summary:images,image_recovery:{run_id:'run_synthetic'},
-  image_verification:{...images,verified:true,basis:'current_run_image_refs',shop_id:'shop-a',run_id:'run_synthetic'},
+  image_verification:{...images,verified:true,basis:'current_run_image_refs',shop_id:shopA,run_id:'run_synthetic'},
   sku_summary:{status:'not_started',message:'SKU 尚未开始。'}});
  const nodes=harness({jobs:[job]}).render();assert.match(text(nodes),/图片已齐 554 \/ 554 · 待补 0/);assert.match(text(nodes),/最近一次采集已完成/);assert.match(text(nodes.find(n=>n.type==='details')),/SKU 尚未开始/);
  assert.doesNotMatch(text(nodes),/SKU 待采集|完整 0 \/ 0|图片完整性待核验/);
+});
+
+
+test('verified partial publication is visible as imported partial with exact image counts and no complete-capture claim or extra request',()=>{
+ const shopId='shop_'+'1'.repeat(24),job={id:'collect_'+'2'.repeat(32),shop_id:shopId,kind:'shop',status:'manual_review',reason:'capture_gate_requires_review',ended_at:'2026-10-08T04:00:00Z',session:{status:'partial',cardCount:2000},progress:{cards:2000,terminal:true,capture_complete:false,accepted_into_history:false,stop:'scroll_failed'},partial_publication:{shop_id:shopId,run_id:'run_'+'3'.repeat(24),status:'partial',cards:2000,image_saved:1950,image_missing:50,dashboard_built:true,verified:true}};
+ const h=harness({latest_job:job,jobs:[job]},{shopId}),nodes=h.render(),view=h.api.collectionView({browser_mode:'local_chrome',latest_job:job,jobs:[job]});
+ assert.match(text(nodes),/已入库（部分采集）/);assert.match(text(nodes),/本轮已读 2000/);assert.ok(text(nodes).includes('主图 1950 / 2000 · 待补 50'));assert.match(text(nodes),/不代表全店商品总数/);assert.doesNotMatch(text(nodes),/capture_gate_requires_review/);
+ assert.doesNotMatch(text(nodes),/本轮未入库|最近一次采集已完成|本店采集完成|继续保存本轮/);assert.equal(view.complete,false);assert.equal(view.reviewPending,false);assert.equal(h.requests.length,0);
+ assert.equal(h.api.collectionCompletionTitle(h.api.collectionCompletion(job,shopId)),'已入库（部分采集）');assert.equal(h.api.collectionCompletion(job,'shop_'+'9'.repeat(24)),null);
+});
+
+test('a later loading timeout keeps its failure and an independent previous saved-data link; retry requires one explicit click',async()=>{
+ const shopId='shop_'+'1'.repeat(24),old={id:'collect_'+'2'.repeat(32),kind:'shop',shop_id:shopId,status:'manual_review',ended_at:'2026-10-08T11:33:16Z',partial_publication:{shop_id:shopId,run_id:'run_'+'3'.repeat(24),status:'partial',cards:2000,image_saved:1886,image_missing:114,dashboard_built:true,verified:true}};
+ const latest={id:'collect_'+'4'.repeat(32),kind:'shop',shop_id:shopId,status:'manual_review',reason:'storefront_load_timeout',capture_lock_released:true,ended_at:'2026-10-09T05:03:12Z',session:{status:'partial',cardCount:2000},progress:{cards:2000,terminal:true,capture_complete:false,accepted_into_history:false}};
+ const h=harness({latest_job:latest,jobs:[latest,old]},{shopId}),nodes=h.render(),content=text(nodes),view=h.api.collectionView({browser_mode:'local_chrome',latest_job:latest,jobs:[latest,old]});
+ assert.match(content,/底部加载超时/);assert.match(content,/已读取 2000.*本轮未入库/);assert.match(content,/本轮占用已释放/);assert.match(content,/最近已保存：2000 张商品（部分采集）/);assert.match(content,/2026-10-08/);assert.ok(content.includes('主图 1886 / 2000 · 待补 114'));assert.doesNotMatch(content,/最近一次采集已完成|本店采集完成/);
+ assert.equal(view.latest.id,latest.id);assert.equal(view.complete,false);assert.equal(view.partialPublication,null);assert.equal(h.requests.length,0);assert.equal(latest.status,'manual_review');
+ const link=nodes.find(n=>n.type==='a'&&text(n)==='查看已保存数据');assert.ok(link);assert.equal(new URL(link.props.href,'http://localhost:8878').searchParams.get('pdd_shop'),shopId);
+ const retry=nodes.find(n=>n.type==='button'&&text(n)==='重试采集');assert.equal(retry.props.disabled,false);await retry.props.onClick();const posts=h.requests.filter(r=>r.options?.method==='POST');assert.equal(posts.length,1);assert.equal(posts[0].url,'/__pdd_collection_start');assert.deepEqual(JSON.parse(posts[0].options.body),{shop_id:shopId,kind:'shop'});
+});
+
+test('foreign or unverified historical partial data cannot appear beside a failed capture',()=>{
+ const shopId='shop_'+'1'.repeat(24),latest={id:'collect_'+'4'.repeat(32),kind:'shop',shop_id:shopId,status:'manual_review',reason:'storefront_load_timeout',capture_lock_released:true,session:{status:'partial'},progress:{cards:2000,terminal:true,capture_complete:false,accepted_into_history:false}},old={id:'collect_'+'2'.repeat(32),kind:'shop',shop_id:shopId,status:'manual_review',partial_publication:{shop_id:shopId,run_id:'run_'+'3'.repeat(24),status:'partial',cards:2000,image_saved:1886,image_missing:114,dashboard_built:true,verified:true}};
+ for(const invalid of [{...old,shop_id:'shop_'+'9'.repeat(24)},{...old,partial_publication:{...old.partial_publication,verified:false}},{...old,partial_publication:{...old.partial_publication,image_missing:113}}]){
+  const h=harness({latest_job:latest,jobs:[latest,invalid]},{shopId}),nodes=h.render();assert.doesNotMatch(text(nodes),/最近已保存/);assert.equal(nodes.some(n=>n.type==='a'&&text(n)==='查看已保存数据'),false);assert.equal(h.requests.length,0);
+ }
 });

@@ -21,6 +21,7 @@ from pdd_monitor.competitor_service import CompetitorService
 
 class OtherServiceStub:
     def __init__(self, project, publisher=None):
+        self.project = Path(project)
         self.publisher = publisher
 
     def status(self):
@@ -40,6 +41,7 @@ class IntakeHTTPTests(unittest.TestCase):
         self.publisher_calls = []
         self.published = threading.Event()
         self.services = []
+        self.intake = None
         self.patchers = []
         self.errors = []
         self.server = None
@@ -72,12 +74,21 @@ class IntakeHTTPTests(unittest.TestCase):
                 raise self.publisher_result
             return self.publisher_result
 
+        def intake(project, publisher=None):
+            self.intake = CompetitorService(project, publisher)
+            return self.intake
+
         for patcher in (
             patch.object(sqlite3, 'connect', side_effect=AssertionError('Database use forbidden')),
             patch.object(socket, 'create_connection', side_effect=loopback_only),
             patch('pdd_monitor.artist_heat_service.ArtistHeatService', side_effect=stub),
             patch('pdd_monitor.profit_service.ProfitService', side_effect=stub),
             patch('pdd_monitor.agent_service.AgentService', side_effect=stub),
+            patch('pdd_monitor.competitor_service.CompetitorService', side_effect=intake),
+            # These HTTP tests own the intake queue, not unrelated periodic jobs.
+            patch('pdd_monitor.agent_daily.DailyAgent.start'),
+            patch('pdd_monitor.collection_service.CollectionService.start_loop'),
+            patch('pdd_monitor.backup_scheduler.BackupScheduler.start'),
             patch.object(dashboard_runtime, 'build_dashboard', side_effect=publish),
             patch.object(dashboard_runtime, 'ThreadingHTTPServer', side_effect=factory),
         ):
@@ -99,6 +110,8 @@ class IntakeHTTPTests(unittest.TestCase):
             self.server.shutdown()
             self.server.server_close()
         self.thread.join(3)
+        if self.intake is not None:
+            self.intake.close()
         for patcher in reversed(self.patchers):
             patcher.stop()
 
@@ -116,17 +129,19 @@ class IntakeHTTPTests(unittest.TestCase):
             connection.close()
 
     def poll(self, job_id):
-        for _ in range(100):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
             code, body, headers = self.request('GET', '/__pdd_competitor_status?job_id=' + job_id)
             self.assertEqual(code, 200)
-            if body['status'] != 'running':
+            if body['status'] not in ('queued', 'running'):
                 return body
             time.sleep(0.01)
-        self.fail('Publisher not completed')
+        self.fail('Intake queue did not reach a terminal state')
 
     def test_actual_http_register_poll_and_repeat(self):
         code, body, headers = self.request('POST', '/__pdd_competitor_add', {'name': 'SYNTHETIC shop'})
         self.assertEqual(code, 202)
+        self.assertEqual(body['status'], 'queued')
         self.assertFalse(body['receipt']['dashboard_built'])
         final = self.poll(body['job_id'])
         self.assertEqual(final['status'], 'succeeded')
@@ -183,7 +198,7 @@ class IntakeHTTPTests(unittest.TestCase):
         self.assertEqual(code, 202)
         final = self.poll(body['job_id'])
         self.assertEqual(final['status'], 'failed')
-        self.assertEqual(final['error_code'], 'dashboard_build_failed')
+        self.assertEqual(final['error_code'], 'registration_finalize_failed')
         self.assertEqual(final['receipt']['registration_status'], 'registered')
         self.assertFalse(final['receipt']['dashboard_built'])
         path = self.project / 'state/competitors/targets' / (final['receipt']['target_id'] + '.json')
@@ -237,8 +252,12 @@ class IntakeHTTPTests(unittest.TestCase):
         for field in ('website_collection_performed', 'baseline_changed', 'history_deleted'):
             self.assertIs(receipt[field], False)
         code, conflict, _ = self.request('POST', '/__pdd_competitor_tracking', {**payload, 'status': 'paused'})
-        self.assertEqual(code, 409)
+        self.assertEqual(code, 202)
+        self.assertEqual(conflict['status'], 'queued')
+        conflict = self.poll(conflict['job_id'])
+        self.assertEqual(conflict['status'], 'failed')
         self.assertEqual(conflict['error_code'], 'revision_conflict')
+        self.assertEqual(conflict['current_revision'], 1)
         code, body, _ = self.request('POST', '/__pdd_competitor_tracking', {**payload, 'status': 'paused', 'expected_revision': 1})
         self.assertEqual(code, 202)
         paused = self.poll(body['job_id'])['receipt']
@@ -280,20 +299,44 @@ class IntakeHTTPTests(unittest.TestCase):
         self.assertEqual(code, 202)
         final = self.poll(body['job_id'])
         self.assertEqual(final['status'], 'failed')
-        self.assertEqual(final['error_code'], 'dashboard_build_failed')
+        self.assertEqual(final['error_code'], 'registration_finalize_failed')
         self.assertFalse(final['receipt']['dashboard_built'])
         self.assertEqual(final['receipt']['setting_status'], 'saved')
         setting = self.project / 'state/competitors/tracking' / (target['shop_id'] + '.json')
         self.assertEqual(json.loads(setting.read_text(encoding='utf-8'))['status'], 'enabled')
 
-    def test_tracking_storage_failure_returns_503_without_build_success(self):
-        with patch.object(CompetitorService, 'update_tracking', side_effect=OSError('SYNTHETIC denied')):
+    def test_tracking_ack_storage_failure_returns_503_without_build_success(self):
+        target = self.register_stable()
+        published = len(self.publisher_calls)
+        with patch.object(CompetitorService, '_save', side_effect=OSError('SYNTHETIC denied')):
             code, body, _ = self.request('POST', '/__pdd_competitor_tracking',
-                {'target_id': 'synthetic', 'status': 'enabled', 'expected_revision': 0})
+                {'target_id': target['target_id'], 'status': 'enabled', 'expected_revision': 0})
         self.assertEqual(code, 503)
         self.assertEqual(body['error_code'], 'local_file_unavailable')
         self.assertNotIn('receipt', body)
-        self.assertFalse(self.publisher_calls)
+        self.assertEqual(len(self.publisher_calls), published)
+        self.assertFalse((self.project / 'state/competitors/tracking').exists())
+
+    def test_tracking_mutation_storage_failure_keeps_202_and_durable_failed_job(self):
+        target = self.register_stable()
+        published = len(self.publisher_calls)
+        payload = {'target_id': target['target_id'], 'status': 'enabled', 'expected_revision': 0}
+        with patch('pdd_monitor.competitor_service.set_target_tracking',
+                   side_effect=OSError('SYNTHETIC setting denied')):
+            code, body, _ = self.request('POST', '/__pdd_competitor_tracking', payload)
+            self.assertEqual(code, 202)
+            self.assertEqual(body['status'], 'queued')
+            self.assertFalse(body['receipt']['dashboard_built'])
+            final = self.poll(body['job_id'])
+        self.assertEqual(final['status'], 'failed')
+        self.assertEqual(final['error_code'], 'registration_finalize_failed')
+        self.assertFalse(final['receipt']['dashboard_built'])
+        job = self.project / 'state/local_collection/registrations' / (body['job_id'] + '.json')
+        saved = json.loads(job.read_text(encoding='utf-8'))
+        self.assertEqual(saved['status'], 'failed')
+        self.assertEqual(saved['_payload'], payload)
+        self.assertEqual(len(self.publisher_calls), published)
+        self.assertFalse((self.project / 'state/competitors/tracking').exists())
 
 
 if __name__ == '__main__':

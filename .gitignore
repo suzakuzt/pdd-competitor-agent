@@ -82,3 +82,14 @@ htmlcov/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Current-chat cooperation state and private receipt files
+**/private.json
+**/leases.private.json
+**/*.private.json
+/agent-cooperation/*.json
+/agent-cooperation/market-upgrade/
+/dashboard/.openai/
+/dashboard/reports/
+/AGENTS.md
+/START_HERE.txt

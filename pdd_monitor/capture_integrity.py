@@ -20,6 +20,18 @@ MAX_BATCHES = 10000
 MAX_SLOTS = 100000
 IDENTITY_FIELDS = ('identityTitle', 'imageUrl', 'goodsUrl')
 RELEVANT = ('ready', 'pending')
+HORIZONTAL_POLICY = 'column_relative_horizontal_v1'
+MAX_HORIZONTAL_CHANGE = 32
+SCROLL_COVERAGE_POLICY = 'inspected_dom_frontier_v1'
+FRONTIER_RECOVERY_POLICY = 'bounded_frontier_reentry_v1'
+FRONTIER_RECOVERY_V2 = 'bounded_frontier_reentry_v2'
+FRONTIER_RECOVERY_V3 = 'bounded_frontier_reentry_v3'
+POST_WAIT_READ_POLICY = 'formal_stationary_after_wait_v1'
+FRONTIER_STATIONARY_READ_KIND = 'frontier_stationary_read_v1'
+LOADING_REGION_FIELDS = ('basis', 'label', 'documentTop', 'documentBottom', 'left', 'right', 'width', 'height', 'viewportTop', 'viewportBottom')
+# Adjacent DOMRects may report a shared edge one float32 ULP apart. Restrict
+# the tolerance to column contact; all card and first-baseline checks stay exact.
+COLUMN_CONTACT_EPSILON = 1e-4
 
 
 class _Invalid(ValueError):
@@ -92,11 +104,11 @@ def requires_capture_integrity(snapshot):
     text = ' '.join(str(evidence.get(k, '')) for k in ('mode', 'completionRule', 'rowTimeMeaning')).lower()
     if any(marker in text for marker in ('offviewport', 'all rendered nonhidden', 'rendered_nonhidden', 'all current nonhidden')):
         return True
-    if any(k in evidence for k in ('pendingSlots', 'pendingSlotCount', 'checkpointManifest', 'captureSession')):
+    if any(k in evidence for k in ('pendingSlots', 'pendingSlotCount', 'checkpointManifest', 'captureSession', 'horizontalLayoutPolicy', 'scrollCoveragePolicy', 'frontierRecoveryPolicy')):
         return True
     rows = snapshot.get('rows', [])
     return isinstance(rows, list) and any(isinstance(row, dict) and (
-        'latestBatch' in row or ('slot' in row and 'ready' in row and 'firstRenderedAt' in row)) for row in rows)
+        'horizontalGeometry' in row or 'latestBatch' in row or ('slot' in row and 'ready' in row and 'firstRenderedAt' in row)) for row in rows)
 
 
 def _origin(url):
@@ -153,7 +165,119 @@ def _number_text(number):
     return str(int(number)) if number == int(number) else str(number)
 
 
-def _replay(batch, previous, slots, rows, position_anchors, expected, origin, maximum_scroll):
+def _horizontal_rect(rect, keys):
+    return (isinstance(rect, dict) and set(rect) == set(keys) and
+            all(_finite(rect.get(key)) for key in ('left', 'right', 'width')) and
+            rect['width'] > 0 and rect['right'] > rect['left'] and
+            abs(rect['right'] - rect['left'] - rect['width']) <= 1e-6)
+
+
+def _horizontal_columns(batch, counts, cards):
+    columns = batch.get('columnRects')
+    _need(isinstance(columns, list) and len(columns) == len(counts) and
+          all(_horizontal_rect(rect, ('domColumn', 'left', 'right', 'width')) and
+              type(rect['domColumn']) is int and rect['domColumn'] == index
+              for index, rect in enumerate(columns)), 'invalid_horizontal_geometry', '缺少完整DOM列水平几何')
+    _need(all(columns[index-1]['right'] <= rect['left'] + COLUMN_CONTACT_EPSILON for index, rect in enumerate(columns) if index),
+          'column_relative_layout_changed', 'DOM列发生交叉或覆盖')
+    for card in cards:
+        geometry = card.get('horizontalGeometry')
+        column = columns[card['domColumn']]
+        _need(_horizontal_rect(geometry, ('left', 'right', 'width', 'relativeLeft', 'relativeRight')) and
+              all(_finite(geometry.get(key)) for key in ('relativeLeft', 'relativeRight')) and
+              abs(geometry['left'] - column['left'] - geometry['relativeLeft']) <= 1e-6 and
+              abs(geometry['right'] - column['left'] - geometry['relativeRight']) <= 1e-6 and
+              geometry['relativeLeft'] >= -1 and geometry['relativeRight'] <= column['width'] + 1 and
+              math.floor(geometry['left'] + 0.5) == card['position']['left'],
+              'invalid_horizontal_geometry', '原卡水平几何与父列、实际位置不一致')
+    return columns
+
+
+def _loading_region(region, page):
+    return (all(_finite(page.get(key)) for key in ('viewportWidth', 'viewportHeight', 'scrollTop', 'scrollHeight', 'readCoverageBottom')) and
+            page['viewportWidth'] > 0 and page['viewportHeight'] > 0 and page['scrollTop'] >= 0 and page['scrollHeight'] >= page['viewportHeight'] and
+            isinstance(region, dict) and set(region) == set(LOADING_REGION_FIELDS) and
+            region['basis'] == 'public_trailing_loading_region_v1' and isinstance(region['label'], str) and
+            re.fullmatch(r'(?:正在加载中|正在加载|加载中)[.…\s]*', region['label']) is not None and
+            all(_finite(region[key]) for key in LOADING_REGION_FIELDS if key not in ('basis', 'label')) and
+            0 < region['width'] and 0 < region['height'] <= page['viewportHeight'] and
+            region['documentTop'] >= page['readCoverageBottom'] - 2 and region['documentBottom'] <= page['scrollHeight'] + 2 and
+            region['left'] >= -2 and region['right'] <= page['viewportWidth'] + 2 and
+            abs(region['right'] - region['left'] - region['width']) <= 1e-6 and
+            abs(region['documentBottom'] - region['documentTop'] - region['height']) <= 1e-6 and
+            abs(region['viewportTop'] - (region['documentTop'] - page['scrollTop'])) <= 2 and
+            abs(region['viewportBottom'] - (region['documentBottom'] - page['scrollTop'])) <= 2)
+
+
+def _measured_recovery(previous, shop_name, policy):
+    if policy not in (FRONTIER_RECOVERY_V2, FRONTIER_RECOVERY_V3):
+        return None
+    region = previous.get('frontierLoadingRegion')
+    if not _loading_region(region, previous) or region['viewportTop'] >= previous['viewportHeight'] or region['viewportBottom'] <= 0:
+        return None
+    pixels = max(4, math.ceil(previous['scrollTop'] + previous['viewportHeight'] - region['documentTop'] + 4))
+    if pixels <= 2 or pixels > min(previous['viewportHeight'], previous['scrollTop']):
+        return None
+    return {'policy': policy, 'upPixels': pixels, 'region': region, 'shopName': shop_name,
+            'readCoverageBottom': previous['readCoverageBottom'], 'viewportWidth': previous['viewportWidth']}
+
+
+def _v2_recovery(previous, shop_name):
+    return _measured_recovery(previous, shop_name, FRONTIER_RECOVERY_V2)
+
+
+def _v3_recovery(previous, shop_name):
+    return _measured_recovery(previous, shop_name, FRONTIER_RECOVERY_V3)
+
+def _scroll_receipt(receipt, scroll, previous, recovery=None):
+    fields = ('policy', 'fromScrollTop', 'observedFrom', 'targetScrollTop', 'immediateTop',
+              'maxAllowedScrollTop', 'viewportHeight', 'scrollHeight')
+    _need(isinstance(receipt, dict) and set(receipt) == set(fields) | ({'frontierRecovery'} if recovery else set()) and
+          receipt.get('policy') == SCROLL_COVERAGE_POLICY and
+          all(_finite(receipt.get(key)) for key in fields if key != 'policy') and
+          receipt['fromScrollTop'] == scroll['from'] and
+          receipt['targetScrollTop'] == scroll['from'] + scroll['requestedPixels'] and
+          receipt['maxAllowedScrollTop'] == scroll['maxAllowedScrollTop'] and
+          receipt['viewportHeight'] == previous['viewportHeight'] and
+          receipt['scrollHeight'] >= receipt['viewportHeight'] and
+          all(previous['scrollTop'] - 2 <= receipt[key] <= scroll['maxAllowedScrollTop'] + 2
+              for key in ('observedFrom', 'immediateTop')),
+          'invalid_scroll_receipt', '滚动缺少同次公开DOM命令收据或超出已读取覆盖')
+    if recovery:
+        result = receipt['frontierRecovery']
+        fields = ('policy', 'upPixels', 'upTargetScrollTop', 'upObservedScrollTop', 'returnTargetScrollTop', 'returnObservedScrollTop')
+        v2 = recovery['policy'] in (FRONTIER_RECOVERY_V2, FRONTIER_RECOVERY_V3)
+        if v2:
+            fields += ('loadingBefore', 'loadingOutside', 'loadingReturned', 'settleFrames', 'settleMs')
+        _need(isinstance(result, dict) and set(result) == set(fields) and
+              result.get('policy') == recovery['policy'] and recovery['policy'] in (FRONTIER_RECOVERY_POLICY, FRONTIER_RECOVERY_V2, FRONTIER_RECOVERY_V3) and
+              all(_finite(result.get(key)) for key in fields if key not in ('policy', 'loadingBefore', 'loadingOutside', 'loadingReturned')) and
+              result['upPixels'] == recovery['upPixels'] and
+              result['upTargetScrollTop'] == max(0, receipt['observedFrom'] - recovery['upPixels']) and
+              result['upObservedScrollTop'] >= 0 and abs(result['upObservedScrollTop'] - result['upTargetScrollTop']) <= 2 and
+              2 < receipt['observedFrom'] - result['upObservedScrollTop'] <= recovery['upPixels'] + 2 and
+              result['returnTargetScrollTop'] == scroll['from'] + scroll['requestedPixels'] and
+              result['returnObservedScrollTop'] == receipt['immediateTop'],
+              'invalid_scroll_receipt', '前沿重入缺少真实有界上移或回到已检区域的收据')
+        if v2:
+            _need(type(result['settleFrames']) is int and result['settleFrames'] in (0, 1, 2) and
+                  0 <= result['settleMs'] <= 3000 and (result['settleFrames'] == 2 or result['settleMs'] >= 200) and
+                  abs(receipt['observedFrom'] - previous['scrollTop']) <= 2,
+                  'invalid_scroll_receipt', '加载区域退出后未留原生帧或有界事件处理时间')
+            for key, top in (('loadingBefore', receipt['observedFrom']), ('loadingOutside', result['upObservedScrollTop']), ('loadingReturned', receipt['immediateTop'])):
+                geometry = result[key]
+                _need(_loading_region(geometry, previous | {'scrollTop': top, 'scrollHeight': receipt['scrollHeight']}) and
+                      geometry['basis'] == recovery['region']['basis'] and geometry['label'] == recovery['region']['label'] and
+                      all(abs(geometry[field] - recovery['region'][field]) <= 2 for field in ('documentTop', 'documentBottom', 'left', 'right', 'width', 'height')),
+                      'invalid_scroll_receipt', '加载区域原生几何与本次命令不匹配')
+            _need(result['loadingBefore']['viewportTop'] < previous['viewportHeight'] and result['loadingBefore']['viewportBottom'] > 0 and
+                  result['loadingOutside']['viewportTop'] >= previous['viewportHeight'] + 2 and
+                  result['loadingReturned']['viewportTop'] < previous['viewportHeight'] and result['loadingReturned']['viewportBottom'] > 0,
+                  'invalid_scroll_receipt', '没有实际加载区域完全退出并回到视口的收据')
+
+
+def _replay(batch, previous, slots, rows, position_anchors, expected, origin, maximum_scroll,
+            horizontal_policy=None, column_anchors=None, scroll_policy=None, recovery_policy=None, recovered_frontiers=None, shop_name=None, post_wait_read_policy=None):
     """Validate an accepted batch and derive independent row/time state."""
     _need(batch.get('driverVersion') == 5 and type(batch.get('driverVersion')) is int, 'unsupported_driver', '批次驱动版本不受支持')
     actual = _identity(batch.get('pageUrl'))
@@ -167,6 +291,19 @@ def _replay(batch, previous, slots, rows, position_anchors, expected, origin, ma
           batch['scrollTop'] >= 0 and batch['viewportHeight'] > 0 and batch['viewportWidth'] > 0,
           'invalid_viewport', '视口或滚动位置无效')
     scroll = batch.get('scrollEvidence')
+    _need((batch.get('scrollCoveragePolicy') == scroll_policy if scroll_policy else
+           'scrollCoveragePolicy' not in batch), 'scroll_policy_mismatch', '批次滚动覆盖声明与本次协议不一致')
+    _need((batch.get('frontierRecoveryPolicy') == recovery_policy if recovery_policy else
+           'frontierRecoveryPolicy' not in batch), 'frontier_recovery_policy_mismatch', '批次前沿重入协议与本次声明不一致')
+    _need((batch.get('postWaitReadPolicy') == post_wait_read_policy if post_wait_read_policy else
+           'postWaitReadPolicy' not in batch), 'post_wait_read_policy_mismatch', '批次正式原地读取声明与本次协议不一致')
+    if recovery_policy in (FRONTIER_RECOVERY_V2, FRONTIER_RECOVERY_V3):
+        _need('frontierLoadingRegion' in batch and (batch['frontierLoadingRegion'] is None or _loading_region(batch['frontierLoadingRegion'], batch)),
+              'invalid_frontier_loading_geometry', '缺少本店列表后唯一公开加载区域的完整几何')
+    else:
+        _need('frontierLoadingRegion' not in batch, 'frontier_recovery_policy_mismatch', '旧协议不得隐式加入新加载几何')
+    recovery = None
+    frontier = tuple(sorted(slot for slot, entry in slots.items() if entry['state'] in RELEVANT))
     if previous is None:
         _need(batch['scrollTop'] <= 2 and scroll is None, 'not_started_at_top', '首批未从列表顶部开始')
     else:
@@ -175,16 +312,53 @@ def _replay(batch, previous, slots, rows, position_anchors, expected, origin, ma
         _need(batch['scrollTop'] >= previous['scrollTop'] - 2, 'reverse_scroll', '采集中出现反向滚动')
         _need(batch['scrollTop'] <= previous['scrollTop'] + 2 or isinstance(scroll, dict),
               'unrecorded_scroll', '移动缺少滚动证据')
+        if scroll_policy:
+            _need(isinstance(scroll, dict), 'invalid_scroll_receipt', '非首批缺少明确滚动命令收据')
         if scroll is not None:
             _need(isinstance(scroll, dict), 'invalid_scroll', '滚动证据无效')
-            limit = max(previous['scrollTop'], min(previous['readCoverageBottom'] or previous['scrollTop'],
-                                                  previous['scrollHeight'] - previous['viewportHeight']))
-            requested = max(0, min(previous['viewportHeight'] * maximum_scroll, limit - previous['scrollTop']))
+            limit = (max(previous['scrollTop'], previous['readCoverageBottom'] or previous['scrollTop']) if scroll_policy else
+                     max(previous['scrollTop'], min(previous['readCoverageBottom'] or previous['scrollTop'],
+                                                   previous['scrollHeight'] - previous['viewportHeight'])))
+            stationary = scroll.get('kind') == FRONTIER_STATIONARY_READ_KIND
+            fields = {'kind', 'from', 'readCoverageBottom', 'maxAllowedScrollTop', 'requestedPixels', 'requestedViewportUnits', 'scrollReceipt'}
+            if post_wait_read_policy:
+                expected_fields = fields | ({'frontierRecoveryRequest'} if 'frontierRecoveryRequest' in scroll else set())
+                _need(set(scroll) == expected_fields and all(_finite(scroll.get(key)) for key in fields - {'kind', 'scrollReceipt'}),
+                      'invalid_post_wait_stationary_read', '已声明的新正式读取协议不接受额外模式字段或非数字滚动量')
+            if stationary:
+                _need(post_wait_read_policy == POST_WAIT_READ_POLICY and recovery_policy in (FRONTIER_RECOVERY_V2, FRONTIER_RECOVERY_V3) and
+                      scroll_policy == SCROLL_COVERAGE_POLICY and previous['noProgressReads'] in ((1, 2, 3) if recovery_policy == FRONTIER_RECOVERY_V3 else (1, 2)) and
+                      set(scroll) == fields and all(_finite(scroll.get(key)) for key in fields - {'kind', 'scrollReceipt'}),
+                      'invalid_post_wait_stationary_read', '正式原地读取缺少显式协议、前批无进展或精确零移动证据')
+            requested = 0 if stationary else max(0, min(previous['viewportHeight'] * maximum_scroll, limit - previous['scrollTop']))
             _need(scroll.get('from') == previous['scrollTop'] and scroll.get('readCoverageBottom') == previous['readCoverageBottom'] and
                   scroll.get('maxAllowedScrollTop') == limit and scroll.get('requestedPixels') == requested and
                   _finite(scroll.get('requestedViewportUnits')) and abs(scroll['requestedViewportUnits'] - requested / previous['viewportHeight']) < 1e-9 and
-                  scroll.get('kind') == ('normal_scroll' if requested > 0 else 'stationary_read') and batch['scrollTop'] <= limit + 2,
+                  scroll.get('kind') == (FRONTIER_STATIONARY_READ_KIND if stationary else ('normal_scroll' if requested > 0 else 'stationary_read')) and batch['scrollTop'] <= limit + 2,
                   'scroll_coverage_gap', '滚动超出已读取覆盖或记录与前批不一致')
+            if scroll_policy:
+                up_pixels = min(80, previous['viewportHeight'] * 0.1, previous['scrollTop'])
+                request_v2 = (_v3_recovery(previous, shop_name) if recovery_policy == FRONTIER_RECOVERY_V3 else _v2_recovery(previous, shop_name)) if recovery_policy in (FRONTIER_RECOVERY_V2, FRONTIER_RECOVERY_V3) else None
+                eligible = bool(not stationary and recovery_policy and previous['noProgressReads'] in ((1, 2) if recovery_policy == FRONTIER_RECOVERY_V3 else (1,)) and (request_v2 is not None if recovery_policy in (FRONTIER_RECOVERY_V2, FRONTIER_RECOVERY_V3) else up_pixels > 2) and frontier not in recovered_frontiers)
+                if eligible:
+                    recovery = scroll.get('frontierRecoveryRequest')
+                    expected_request = request_v2 if recovery_policy in (FRONTIER_RECOVERY_V2, FRONTIER_RECOVERY_V3) else {'policy': recovery_policy, 'upPixels': up_pixels}
+                    _need(isinstance(recovery, dict) and set(recovery) == set(expected_request) and recovery.get('policy') == recovery_policy and
+                          _finite(recovery.get('upPixels')) and abs(recovery['upPixels'] - expected_request['upPixels']) <= 1e-6 and
+                          (recovery == expected_request if request_v2 else True),
+                          'frontier_recovery_request_mismatch', '前沿重入命令与首次无进展、有界次数或距离不一致')
+                else:
+                    _need('frontierRecoveryRequest' not in scroll,
+                          'frontier_recovery_policy_mismatch', '未获本次前沿重入许可或试图重复同一前沿')
+                _scroll_receipt(scroll.get('scrollReceipt'), scroll, previous, recovery)
+                if stationary:
+                    ack = scroll['scrollReceipt']
+                    _need(all(abs(value - previous['scrollTop']) <= 2 for value in
+                              (ack['observedFrom'], ack['immediateTop'], batch['scrollTop'])),
+                          'invalid_post_wait_stationary_read', '正式原地读取的原生起点、立即位置或最终读点发生移动')
+            else:
+                _need('scrollReceipt' not in scroll and 'frontierRecoveryRequest' not in scroll,
+                      'scroll_policy_mismatch', '旧协议不得隐式启用新的滚动收据或重入')
     boundaries = batch.get('boundaries')
     recommendations = batch.get('recommendations')
     _need(isinstance(boundaries, list) and isinstance(recommendations, list), 'invalid_boundary', '缺少结束边界及推荐分界证据')
@@ -252,14 +426,52 @@ def _replay(batch, previous, slots, rows, position_anchors, expected, origin, ma
     _need(required == set(card_map), 'missing_card', '应读取槽位有遗漏')
     bottom = max((c['position']['bottom'] for c in cards), default=None)
     _need(batch.get('readCoverageBottom') == bottom, 'coverage_bottom_mismatch', '读取覆盖下界与实际卡片不符')
+    columns = None
+    if horizontal_policy:
+        _need(batch.get('horizontalLayoutPolicy') == horizontal_policy,
+              'horizontal_policy_mismatch', '批次水平布局协议与本次声明不一致')
+        columns = _horizontal_columns(batch, counts, cards)
+        if column_anchors is not None:
+            _need(all(abs(column['left'] - anchor['left']) <= MAX_HORIZONTAL_CHANGE and
+                      abs(column['width'] - anchor['width']) <= MAX_HORIZONTAL_CHANGE
+                      for column, anchor in zip(columns, column_anchors)),
+                  'column_relative_layout_changed', 'DOM列水平移动或宽度偏离首次基准超过32像素')
+            changed = any(abs(column['left'] - anchor['left']) > 1 or abs(column['width'] - anchor['width']) > 1
+                          for column, anchor in zip(columns, column_anchors))
+            if changed:
+                common = [0] * len(counts)
+                for slot, prior in slots.items():
+                    card = card_map.get(slot)
+                    if prior['state'] == 'ready' and card and card['ready'] and all(
+                            prior['identity'][field] == card.get(field) for field in IDENTITY_FIELDS):
+                        common[card['domColumn']] += 1
+                _need(all(count >= 2 for count in common), 'insufficient_horizontal_anchors',
+                      '每个DOM列不足两个身份稳定的已就绪共有锚点，不能接受水平几何变化')
+    else:
+        _need('horizontalLayoutPolicy' not in batch and 'columnRects' not in batch and
+              all('horizontalGeometry' not in card for card in cards),
+              'horizontal_policy_mismatch', '旧协议批次不能隐式启用新的水平几何规则')
     for slot, prior in slots.items():
         current, card = manifest_map.get(slot), card_map.get(slot)
         _need(current is not None, 'previous_slot_missing', '前批槽位在本批消失')
         if prior['state'] in RELEVANT:
             _need(card is not None and current['state'] in RELEVANT, 'previous_card_missing', '已读取卡片被隐藏或移出列表')
             anchor = position_anchors.get(slot)
-            _need(anchor is not None and all(abs(anchor[k] - card['position'][k]) <= 1 for k in ('top', 'left')),
-                  'layout_changed', '同一槽位偏离首次读取位置超过1个CSS像素')
+            if horizontal_policy:
+                column, base = columns[card['domColumn']], column_anchors[card['domColumn']]
+                geometry = card['horizontalGeometry']
+                _need(anchor is not None and abs(anchor['top'] - card['position']['top']) <= 1 and
+                      abs(anchor['left'] + column['left'] - base['left'] - card['position']['left']) <= 1 and
+                      abs(anchor['relativeLeft'] - geometry['relativeLeft']) <= 1 and
+                      abs(anchor['widthOffset'] - (geometry['width'] - column['width'])) <= 1 and
+                      ('bottom' not in anchor or (abs(anchor['bottom'] - card['position']['bottom']) <= 1 and
+                       abs(anchor['height'] - (card['position']['bottom'] - card['position']['top'])) <= 1)),
+                      'column_relative_layout_changed', '原卡偏离首次垂直基准或父列相对水平基准')
+                _need(prior['state'] != 'ready' or all(prior['identity'][key] == card.get(key) for key in IDENTITY_FIELDS),
+                      'slot_content_conflict', '水平协议不能改变已有就绪槽位的标题、原图或链接')
+            else:
+                _need(anchor is not None and all(abs(anchor[k] - card['position'][k]) <= 1 for k in ('top', 'left')),
+                      'layout_changed', '同一槽位偏离首次读取位置超过1个CSS像素')
             _need(all(prior['identity'][k] is None or prior['identity'][k] == card.get(k) for k in IDENTITY_FIELDS),
                   'slot_content_conflict', '同一槽位标题、原图或链接发生冲突')
             _need(prior['state'] != 'ready' or card['ready'], 'ready_became_pending', '已就绪卡片退回未就绪')
@@ -270,7 +482,18 @@ def _replay(batch, previous, slots, rows, position_anchors, expected, origin, ma
             next_slots[slot] = dict(entry)
             continue
         card = card_map[slot]
-        next_anchors.setdefault(slot, {key: card['position'][key] for key in ('top', 'left')})
+        if slot not in next_anchors:
+            anchor = {key: card['position'][key] for key in ('top', 'left')}
+            if horizontal_policy:
+                column = columns[card['domColumn']]
+                base = column_anchors[card['domColumn']] if column_anchors is not None else column
+                anchor.update(left=anchor['left'] - (column['left'] - base['left']),
+                              relativeLeft=card['horizontalGeometry']['relativeLeft'],
+                              widthOffset=card['horizontalGeometry']['width'] - column['width'])
+            next_anchors[slot] = anchor
+        if horizontal_policy and card['ready'] and 'bottom' not in next_anchors[slot]:
+            next_anchors[slot] = {**next_anchors[slot], 'bottom': card['position']['bottom'],
+                                  'height': card['position']['bottom'] - card['position']['top']}
         first_rendered = slots.get(slot, {}).get('firstRenderedAt') or batch['at']
         next_slots[slot] = {**entry, 'identity': {k: card.get(k) for k in IDENTITY_FIELDS}, 'firstRenderedAt': first_rendered}
         if not card['ready']:
@@ -291,13 +514,16 @@ def _replay(batch, previous, slots, rows, position_anchors, expected, origin, ma
         waiting_at_boundary = visible_boundary and not complete
         if not added and not new_relevant and (reached_frontier or stuck or waiting_at_boundary):
             no_progress += 1
-        _need(no_progress < 3 or complete, 'unreported_stop', '连续三次前沿、停滞或边界读取无进展；停止标记不能被删除后继续')
+        _need(no_progress < (4 if recovery_policy == FRONTIER_RECOVERY_V3 else 3) or complete,
+              'unreported_stop', '达到已声明协议的无进展硬边界；停止标记不能被删除后继续')
     _need(type(batch.get('noProgressReads')) is int and batch['noProgressReads'] == no_progress,
           'no_progress_mismatch', '连续无进展次数与实际批次不符')
     _need(all(_integer(batch.get(k)) for k in ('added', 'seen', 'pending')) and
           (batch['added'], batch['seen'], batch['pending']) == (added, len(next_rows), pending), 'batch_counts_mismatch', '批次累计/新增/未就绪数量不一致')
     _need(type(batch.get('complete')) is bool and batch['complete'] == complete, 'false_complete', '批次完整声明不符合可见结束边界和就绪覆盖')
-    return next_slots, next_rows, next_anchors
+    if recovery:
+        recovered_frontiers.add(frontier)
+    return next_slots, next_rows, next_anchors, column_anchors if column_anchors is not None else columns
 
 
 def verify_capture(snapshot_path, expected_shop_id=None):
@@ -333,6 +559,21 @@ def verify_capture(snapshot_path, expected_shop_id=None):
         evidence = snapshot.get('collectionEvidence')
         _need(isinstance(evidence, dict) and type(evidence.get('driverVersion')) is int and evidence['driverVersion'] == 5,
               'unsupported_driver', '检测到v5证据，但版本缺失、被改写或尚不支持')
+        horizontal_policy = evidence.get('horizontalLayoutPolicy')
+        _need('horizontalLayoutPolicy' not in evidence or horizontal_policy == HORIZONTAL_POLICY,
+              'horizontal_policy_mismatch', '水平布局协议缺失或不受支持')
+        scroll_policy = evidence.get('scrollCoveragePolicy')
+        _need('scrollCoveragePolicy' not in evidence or scroll_policy == SCROLL_COVERAGE_POLICY,
+              'scroll_policy_mismatch', '滚动覆盖协议缺失或不受支持')
+        recovery_policy = evidence.get('frontierRecoveryPolicy')
+        _need('frontierRecoveryPolicy' not in evidence or
+              (recovery_policy in (FRONTIER_RECOVERY_POLICY, FRONTIER_RECOVERY_V2, FRONTIER_RECOVERY_V3) and scroll_policy == SCROLL_COVERAGE_POLICY),
+              'frontier_recovery_policy_mismatch', '前沿重入协议不受支持或缺少已检区域滚动协议')
+        post_wait_read_policy = evidence.get('postWaitReadPolicy')
+        _need('postWaitReadPolicy' not in evidence or
+              (post_wait_read_policy == POST_WAIT_READ_POLICY and recovery_policy in (FRONTIER_RECOVERY_V2, FRONTIER_RECOVERY_V3) and
+               scroll_policy == SCROLL_COVERAGE_POLICY),
+              'post_wait_read_policy_mismatch', '正式原地读取只允许显式声明的v2/v3已检区域协议')
         _need(('importReady' not in evidence or evidence['importReady'] is True) and
               ('checkpointIntegrityStatus' not in evidence or evidence['checkpointIntegrityStatus'] == 'verified'),
               'manual_review_required', '采集会话尚未确认可入库或批次证据需要人工复核')
@@ -378,7 +619,8 @@ def verify_capture(snapshot_path, expected_shop_id=None):
                   'invalid_capture_session', '封存会话字段无效或试图合并不同采集窗口')
         maximum_scroll = evidence.get('maxScrollViewports')
         _need(_finite(maximum_scroll) and 0 < maximum_scroll <= 100, 'invalid_scroll_limit', '缺少有效的正常滚动范围；每次移动仍限已读取覆盖')
-        slots, rows, position_anchors, verified, checks = {}, {}, {}, [], []
+        slots, rows, position_anchors, verified, checks, column_anchors = {}, {}, {}, [], [], None
+        recovered_frontiers = set()
         previous_time, terminal_failure, total_bytes = None, False, fingerprint['byte_count']
         for index, batch_path in enumerate(paths, 1):
             _need(batch_path.resolve().parent == directory.resolve(), 'unsafe_checkpoint_path', '批次文件超出来源目录')
@@ -397,6 +639,14 @@ def verify_capture(snapshot_path, expected_shop_id=None):
             _need(previous_time is None or moment >= previous_time, 'unordered_time', '批次时间倒退')
             previous_time = moment
             checks.append({'at': batch['at'], 'pageUrl': batch.get('pageUrl'), 'verified': batch.get('shopIdentityVerified'), 'stop': batch.get('stop')})
+            _need((batch.get('horizontalLayoutPolicy') == horizontal_policy if horizontal_policy else
+                   'horizontalLayoutPolicy' not in batch), 'horizontal_policy_mismatch', '批次与快照的水平布局声明不一致')
+            _need((batch.get('scrollCoveragePolicy') == scroll_policy if scroll_policy else
+                   'scrollCoveragePolicy' not in batch), 'scroll_policy_mismatch', '批次与快照的滚动覆盖声明不一致')
+            _need((batch.get('frontierRecoveryPolicy') == recovery_policy if recovery_policy else
+                   'frontierRecoveryPolicy' not in batch), 'frontier_recovery_policy_mismatch', '批次与快照的前沿重入声明不一致')
+            _need((batch.get('postWaitReadPolicy') == post_wait_read_policy if post_wait_read_policy else
+                   'postWaitReadPolicy' not in batch), 'post_wait_read_policy_mismatch', '批次与快照的正式原地读取声明不一致')
             if batch.get('stop'):
                 _need(index == n and snapshot['status'] == 'partial' and isinstance(batch['stop'], str) and
                       batch.get('complete') is False and batch.get('added') == 0 and batch.get('seen') == len(rows),
@@ -405,7 +655,9 @@ def verify_capture(snapshot_path, expected_shop_id=None):
                 receipt['warnings'].append('末次失败批次仅作为停止证据；原卡取此前已核验前缀')
                 continue
             _need(not verified or verified[-1]['complete'] is False, 'batch_after_complete', '已结束后又追加批次')
-            slots, rows, position_anchors = _replay(batch, verified[-1] if verified else None, slots, rows, position_anchors, expected, _origin(snapshot['sourceUrl']), maximum_scroll)
+            slots, rows, position_anchors, column_anchors = _replay(batch, verified[-1] if verified else None,
+                slots, rows, position_anchors, expected, _origin(snapshot['sourceUrl']), maximum_scroll,
+                horizontal_policy, column_anchors, scroll_policy, recovery_policy, recovered_frontiers, snapshot.get('shopName'), post_wait_read_policy)
             verified.append(batch)
         _need(verified and rows, 'empty_capture', '没有已核验就绪原卡；应保留失败日志')
         _need(type(evidence.get('verifiedBatchCount')) is int and evidence['verifiedBatchCount'] == len(verified),

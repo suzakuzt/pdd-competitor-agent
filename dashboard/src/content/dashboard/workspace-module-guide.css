@@ -1,0 +1,4 @@
+.pdd-agent-studio .workspace-module-guide{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 18px;margin:0 0 18px;padding:0 0 16px;border-bottom:1px solid var(--border)}
+.pdd-agent-studio .workspace-module-guide p{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:0;font-size:12px;line-height:1.7;color:var(--secondary)}
+.pdd-agent-studio .workspace-module-guide strong{font-weight:500;color:var(--text)}
+@media(max-width:650px){.pdd-agent-studio .workspace-module-guide{align-items:flex-start;gap:10px}.pdd-agent-studio .workspace-module-guide p{font-size:11px}}

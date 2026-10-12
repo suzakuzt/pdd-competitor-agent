@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {PRODUCT_CATEGORIES,productCategories,productCategorySummary,dailyDiscoverySummary,trackingRows,TRACKING_PAGE_SIZE,trackingPage} from '../src/content/dashboard/warehouse-tracking-model.js';
+import {PRODUCT_CATEGORIES,productCategories,productCategorySummary,dailyDiscoverySummary,trackingRows,TRACKING_PAGE_SIZE,trackingPage,wantPinValue,wantPinDisplay,trackingSortLabel} from '../src/content/dashboard/warehouse-tracking-model.js';
 import {focusView} from '../src/content/dashboard/warehouse-focus-model.js';
 
 const card=(observation_id,patch={})=>({shop_id:'A',run_id:'full',date:'2026-10-07',observation_id,view_order:observation_id,
@@ -143,4 +143,29 @@ test('tracking starts from focusView complete catalogue scope without bringing o
  const latest=focusView(queries,'A');assert.equal(latest.date,'2026-10-07');assert.equal(latest.queryId,'warehouse_focus_items');assert.deepEqual(ids(trackingRows(latest.rows,{productCategory:'standee'})),[2,3]);assert.deepEqual(ids(latest.source),[2,3]);
  const historical=focusView(queries,'A','2026-10-06');assert.equal(historical.queryId,'warehouse_records');assert.deepEqual(ids(trackingRows(historical.rows)),[1]);assert.ok(historical.source.every(row=>row.shop_id==='A'&&row.date==='2026-10-06'));
  assert.deepEqual(trackingRows(focusView(queries,'UNKNOWN').rows),[]);
+});
+
+const interest=(value,patch={})=>({want_pin_raw:`${value}人想拼`,want_pin_value:value,want_pin_precision:'exact_display',want_pin_unit:'人',...patch});
+test('want-pin values require an actual exact people count; missing and ambiguous values stay unknown',()=>{
+ assert.equal(wantPinValue(interest(0)),0);assert.equal(wantPinDisplay(interest(8)),'8 人');assert.equal(wantPinDisplay({}),'未显示');
+ for(const patch of [{want_pin_raw:''},{want_pin_value:'8'},{want_pin_value:-1},{want_pin_value:Infinity},{want_pin_value:1.5},{want_pin_unit:'件'},{want_pin_precision:'lower_bound'},{want_pin_precision:null}])assert.equal(wantPinValue(interest(8,patch)),null);
+ assert.equal(wantPinDisplay(interest(1000,{want_pin_raw:'1000+人想拼',want_pin_precision:'lower_bound'})),'1000+人想拼');
+ assert.equal(wantPinValue({sales_value:100,sales_label:'已拼',sales_raw:'已拼100件'}),null);
+});
+test('want-pin lane contains zero and undisplayed sales, excluding every positive-sales and other-label card',()=>{
+ const rows=frozen([card(1,{category:'yipin_gt10',...interest(1000)}),card(2,{category:'yipin_1to10',...interest(900)}),card(3,{category:'other_label',...interest(800)}),card(4,{category:'yipin_zero',yipin_value:0,...interest(2)}),card(5,{category:'unknown',yipin_value:null,...interest(12)}),card(6,{category:'unknown',yipin_value:null}),card(7,{category:'yipin_zero',yipin_value:0,...interest(0)})]);
+ assert.deepEqual(ids(trackingRows(rows,{lane:'want_pin'})),[5,4,7,6]);
+ assert.deepEqual(trackingRows(rows,{lane:'want_pin'}).map(row=>row.yipin_value),[null,0,0,null]);
+ assert.equal(trackingSortLabel(null,'want_pin'),'想拼人数降序');assert.equal(trackingSortLabel({field:'want_pin',direction:'asc'}),'想拼人数升序');
+});
+test('zero and unknown sales default to numeric interest ordering and keep missing values last in both directions',()=>{
+ const rows=frozen([card(1,{category:'unknown',yipin_value:null,...interest(2)}),card(2,{category:'unknown',yipin_value:null,...interest(12)}),card(3,{category:'unknown',yipin_value:null,...interest(0)}),card(4,{category:'unknown',yipin_value:null,...interest(900,{want_pin_precision:'lower_bound'})}),card(5,{category:'unknown',yipin_value:null})]),before=JSON.stringify(rows);
+ assert.deepEqual(ids(trackingRows(rows,{lane:'unknown'})),[2,1,3,4,5]);
+ assert.deepEqual(ids(trackingRows(rows,{lane:'want_pin',sort:{field:'want_pin',direction:'asc'}})),[3,1,2,4,5]);
+ assert.deepEqual(ids(trackingRows(rows,{sort:{field:'want_pin',direction:'desc'}})),[2,1,3,4,5]);assert.equal(JSON.stringify(rows),before);
+});
+test('interest sorting applies after title/category filters and before pagination across the whole result',()=>{
+ const rows=frozen(Array.from({length:60},(_,i)=>card(i+1,{title:i%2?'Alpha 立牌':'Beta 吧唧',category:i%3?'unknown':'yipin_zero',yipin_value:i%3?null:0,...interest(i)})));
+ const filtered=trackingRows(rows,{lane:'want_pin',search:'Alpha',productCategory:'standee',sort:{field:'want_pin',direction:'desc'}});
+ assert.equal(filtered.length,30);assert.equal(filtered[0].want_pin_value,59);assert.equal(trackingPage(filtered,1).shown[0].want_pin_value,9);assert.deepEqual(filtered.flatMap(row=>row.shop_id),Array(30).fill('A'));
 });

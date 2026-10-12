@@ -1,5 +1,6 @@
 """Lifecycle/failure tests: only synthetic temporary projects, no website requests."""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -61,7 +62,7 @@ class CaptureControlAcceptance(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(lambda _: self.begin(), range(2)))
         self.assertEqual(sum(r['acquired'] for r in results), 1)
-        self.assertEqual(next(r for r in results if not r['acquired'])['outcome'], 'collection_locked')
+        self.assertIn(next(r for r in results if not r['acquired'])['outcome'], ('collection_locked', 'maintenance_busy'))
 
     def test_repeated_start_for_different_store_does_not_steal_lock(self):
         first = self.begin()
@@ -201,16 +202,19 @@ class CaptureControlAcceptance(unittest.TestCase):
             self.migrated_job(job, saved)
             with self.assertRaises(ValueError): control.status(self.project, job['job_id'])
 
-    def test_count_drop_is_review_required_even_with_valid_end(self):
+    def test_count_drop_is_a_clue_and_valid_dynamic_catalogue_can_save(self):
         self.old_run(20)
         path, _ = self.old_run(2, 'complete', '2026-10-04T01:00:00Z')
         # Compare a fresh unimported input against the actual latest complete.
         doc = control._read(path); doc['rows'] = doc['rows'][:1]
         path.write_text(json.dumps(doc))
-        with patch('pdd_monitor.capture_integrity.verify_capture', return_value={'valid': True}):
+        with patch('pdd_monitor.capture_integrity.verify_capture', return_value={
+                'valid': True, 'status': 'passed', 'snapshot_sha256': hashlib.sha256(path.read_bytes()).hexdigest()}):
             result = control.check(self.project, path, SHOP)
-        self.assertTrue(result['coverage_drop_requires_review'])
-        self.assertFalse(result['ready_for_rehearsal'])
+        self.assertFalse(result['coverage_drop_requires_review'])
+        self.assertTrue(result['catalogue_count_decreased'])
+        self.assertEqual('latest_verified_capture', result['count_policy'])
+        self.assertTrue(result['ready_for_rehearsal'])
 
     def test_cannot_finish_unimported_or_old_snapshot(self):
         job = self.begin(); path = self.session(job, 'complete')
@@ -243,6 +247,165 @@ class CaptureControlAcceptance(unittest.TestCase):
         job = self.begin(); self.session(job, 'needs_login', retry={'allowed': False})
         control.abandon(self.project, job['job_id'], 'SYNTHETIC login expired')
         with self.assertRaises(ValueError): self.begin(retry_job=job['job_id'])
+
+
+class CaptureReviewAcceptance(unittest.TestCase):
+    """Real integrity replay and business store, confined to synthetic projects."""
+    def setUp(self):
+        from tests.test_capture_integrity import URL as fixture_url, batch, snapshot
+        self.tmp = tempfile.TemporaryDirectory(prefix='pdd_capture_review_SYNTHETIC_')
+        self.addCleanup(self.tmp.cleanup)
+        self.project = Path(self.tmp.name)
+        (self.project / 'AGENTS.md').write_text('SYNTHETIC TEST PROJECT', encoding='utf-8')
+        initialize(self.project / 'data')
+        self.url = fixture_url
+        self.shop = shop_identity_evidence({'sourceUrl': self.url})['shop_id']
+        self.baseline(4)
+        with patch.object(journal, '_now', return_value=datetime(2026, 10, 5, 0, 59, tzinfo=timezone.utc)):
+            self.job = control.begin(self.project, source_url=self.url, shop_name='SYNTHETIC TEST ONLY')
+        self.path = Path(self.job['session_directory'])
+        (self.path / 'batches').mkdir(parents=True)
+        batches = [batch(1), batch(2)]
+        doc = snapshot(batches)
+        doc['collectionEvidence']['attemptId'] = self.job['attempt_id']
+        self.snapshot = self.path / 'snapshot.json'
+        self.snapshot.write_text(json.dumps(doc), encoding='utf-8')
+        for item in batches:
+            (self.path / 'batches' / f'batch_{item["batch"]:04d}.json').write_text(json.dumps(item), encoding='utf-8')
+        self.session_path = self.path / 'session.json'
+        self.session_path.write_text(json.dumps({'attemptId': self.job['attempt_id'], 'phase': 'complete',
+            'sessionId': 'SYNTHETIC', 'importReady': True, 'operation': None,
+            'snapshot': {'file': 'snapshot.json', 'sha256': self.digest(), 'status': 'complete'}}), encoding='utf-8')
+
+    def digest(self):
+        return hashlib.sha256(self.snapshot.read_bytes()).hexdigest()
+
+    def baseline(self, count, stamp='2026-10-05T00:00:00Z'):
+        doc = {'shopName': 'SYNTHETIC TEST ONLY', 'sourceUrl': self.url, 'sort': '上新',
+               'observedFrom': stamp, 'observedTo': stamp, 'status': 'complete', 'endBoundaryObserved': True,
+               'rows': [{'viewOrder': i + 1, 'title': f'SYNTHETIC {i}', 'salesRaw': None,
+                         'imageUrl': None} for i in range(count)]}
+        file = self.project / f'baseline_{count}_{stamp[11:13]}.json'
+        file.write_text(json.dumps(doc), encoding='utf-8')
+        return import_snapshot(self.project / 'data', file)
+
+    def source_bytes(self):
+        return {p.relative_to(self.path).as_posix(): p.read_bytes() for p in self.path.rglob('*') if p.is_file()}
+
+    def database_bytes(self):
+        return {p.name: p.read_bytes() for p in (self.project / 'data').glob('*.sqlite3')}
+
+    def update_session(self, **changes):
+        doc = control._read(self.session_path); doc.update(changes)
+        self.session_path.write_text(json.dumps(doc), encoding='utf-8')
+
+    def approve(self, note='SYNTHETIC independent replay confirms complete boundary; count difference remains only a clue'):
+        return control.approve_coverage_review(self.project, self.job['job_id'], note)
+
+    def defer(self):
+        return control.defer_review(self.project, self.job['job_id'], 'SYNTHETIC preserved source awaits operator count review')
+
+    def test_explicit_count_review_is_immutable_idempotent_and_preserves_sources_and_databases(self):
+        before, db = self.source_bytes(), self.database_bytes()
+        self.assertFalse(control.check(self.project, self.snapshot, self.shop)['coverage_drop_requires_review'])
+        self.assertTrue(control.check(self.project, self.snapshot, self.shop)['catalogue_count_decreased'])
+        reviewed = self.approve()
+        self.assertTrue(reviewed['gate']['ready_for_rehearsal'])
+        self.assertTrue(reviewed['gate']['coverage_drop_reviewed'])
+        self.assertFalse(reviewed['accepted_into_history'])
+        receipt = control._job_dir(self.project, self.job['job_id']) / 'coverage_review.json'
+        original = receipt.read_bytes()
+        self.assertEqual(self.approve()['review'], reviewed['review'])
+        self.assertEqual(receipt.read_bytes(), original)
+        with self.assertRaises(ValueError): self.approve('SYNTHETIC a conflicting new note')
+        self.assertEqual(self.source_bytes(), before); self.assertEqual(self.database_bytes(), db)
+
+    def test_live_operations_unsealed_and_wrong_hash_cannot_be_approved_or_deferred(self):
+        original = self.session_path.read_bytes()
+        for change in ({'phase': 'running'}, {'operation': {'kind': 'step'}}, {'operation': {}}, {'operation': ''}, {'importReady': False},
+                       {'attemptId': 'attempt_' + 'a' * 32},
+                       {'snapshot': {'file': 'snapshot.json', 'sha256': '0' * 64, 'status': 'complete'}}):
+            self.session_path.write_bytes(original); self.update_session(**change)
+            for action in (self.approve, self.defer):
+                with self.assertRaises(ValueError): action()
+            self.assertEqual(control._attempt(self.project, self.job['attempt_id'])['status'], 'running')
+
+    def test_cross_shop_source_cannot_be_approved_or_deferred(self):
+        doc = control._read(self.snapshot)
+        doc['sourceUrl'] = self.url.replace('0001', '0002')
+        self.snapshot.write_text(json.dumps(doc), encoding='utf-8')
+        state = control._read(self.session_path)
+        state['snapshot']['sha256'] = self.digest(); self.update_session(**state)
+        for action in (self.approve, self.defer):
+            with self.assertRaises(ValueError): action()
+
+    def test_invalid_integrity_is_never_approved_or_deferred(self):
+        batch = self.path / 'batches/batch_0002.json'
+        value = control._read(batch); value['scrollTop'] = 451
+        batch.write_text(json.dumps(value), encoding='utf-8')
+        for action in (self.approve, self.defer):
+            with self.assertRaises(ValueError): action()
+        self.assertFalse(control.check(self.project, self.snapshot, self.shop)['valid'])
+
+    def test_approval_only_lifts_count_drop_and_never_wrong_shop_or_later_integrity_failure(self):
+        self.approve()
+        wrong = control.check(self.project, self.snapshot, 'shop_' + 'a' * 24)
+        self.assertFalse(wrong['valid']); self.assertFalse(wrong['ready_for_rehearsal'])
+        batch = self.path / 'batches/batch_0002.json'
+        value = control._read(batch); value['endBoundaryObserved'] = False
+        batch.write_text(json.dumps(value), encoding='utf-8')
+        result = control.check(self.project, self.snapshot, self.shop)
+        self.assertFalse(result['valid']); self.assertFalse(result['ready_for_rehearsal'])
+
+    def test_changed_reference_invalidates_existing_review(self):
+        self.approve()
+        self.baseline(5, '2026-10-05T02:00:00Z')
+        with self.assertRaises(ValueError): control.check(self.project, self.snapshot, self.shop)
+        with self.assertRaises(ValueError): self.approve()
+
+    def test_approve_then_import_and_finish_accepts_exact_run_without_stale_reference_deadlock(self):
+        self.approve()
+        imported = import_snapshot(self.project / 'data', self.snapshot)
+        with self.assertRaises(ValueError): self.defer()
+        # The newly imported exact source is now the complete reference. The old
+        # count-review receipt must not reject a formal successful finish.
+        self.assertFalse(control.check(self.project, self.snapshot, self.shop)['coverage_drop_requires_review'])
+        finished = control.finish(self.project, self.job['job_id'], imported['run_id'])
+        self.assertTrue(finished['accepted_into_history'])
+        self.assertIsNone(journal.get_status(self.project / 'state/collection_attempts')['active_lock'])
+
+    def test_defer_preserves_original_evidence_and_allows_a_different_shop_without_claiming_import(self):
+        before, db = self.source_bytes(), self.database_bytes()
+        deferred = self.defer()
+        self.assertEqual(deferred['journal_status'], 'failed')
+        self.assertEqual(deferred['reason'], 'review_deferred')
+        self.assertFalse(deferred['accepted_into_history']); self.assertIsNone(deferred['run_id'])
+        self.assertTrue(deferred['capture_lock_released'])
+        self.assertEqual(self.source_bytes(), before); self.assertEqual(self.database_bytes(), db)
+        receipt = control._job_dir(self.project, self.job['job_id']) / 'review_deferred.json'
+        self.assertTrue(control._read(receipt)['gate']['valid'])
+        second = control.begin(self.project, source_url=self.url.replace('0001', '0002'), shop_name='SYNTHETIC ANOTHER SHOP')
+        self.assertTrue(second['acquired']); self.assertNotEqual(second['shop_id'], self.shop)
+        with self.assertRaises(ValueError): self.approve()
+
+    def test_partial_publication_source_and_unowned_attempt_cannot_be_deferred(self):
+        release_source = self.project / 'sources' / ('release_' + self.digest()[:24])
+        release_source.mkdir()
+        with self.assertRaises(ValueError): self.defer()
+        self.assertEqual(control._attempt(self.project, self.job['attempt_id'])['status'], 'running')
+        release_source.rmdir()
+        private = control._job_dir(self.project, self.job['job_id']) / 'owner.private.json'
+        owner = control._read(private); owner['owner_token'] = 'SYNTHETIC wrong owner'
+        private.write_text(json.dumps(owner), encoding='utf-8')
+        with self.assertRaises(ValueError): self.defer()
+        with self.assertRaises(ValueError): self.approve()
+
+    def test_blank_note_and_no_count_drop_do_not_create_review_receipt(self):
+        for note in ('', ' ', 'bad\ncontrol'):
+            with self.assertRaises(ValueError): self.approve(note)
+        self.baseline(2, '2026-10-05T02:00:00Z')
+        with self.assertRaises(ValueError): self.approve()
+        self.assertFalse((control._job_dir(self.project, self.job['job_id']) / 'coverage_review.json').exists())
 
 
 if __name__ == '__main__':

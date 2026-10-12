@@ -1,4 +1,6 @@
 // SKU values come from a selected specification capture, never the card's headline price.
+const loginFailures={login_required:'请在原 Chrome 登录拼多多后重试。本次任务已结束，不会自动继续。',login_wait_timeout:'等待扫码登录已超时，本次任务已停止重试，不会自动继续。在原 Chrome 完成登录后，可重新采集 SKU。'};
+const loginFailure=(reason,status)=>loginFailures[reason]||(status==='needs_login'?loginFailures.login_required:'');
 export function skuEligible(row){return ['yipin_gt10','yipin_1to10'].includes(row?.category)&&Number.isFinite(row?.yipin_value)&&row.yipin_value>0;}
 const skuAmount=value=>value!==null&&value!==undefined&&value!==''&&/^\d+(?:\.\d{1,2})?$/.test(String(value))&&Number.isFinite(Number(value));
 export function skuPrice(row,kind='current'){
@@ -33,7 +35,7 @@ export function skuView(data,row,shopId){
  const failures={login_required:'请在原 Chrome 登录拼多多后重试。',connection_required:'请在 Chrome 允许本机采集连接后重试。',access_restricted:'请在 Chrome 完成人工验证后重试。',identity_mismatch:'未能确认当前商品，已停止读取，未混入其他商品。',sku_card_ambiguous:'本轮有同标题同主图的多张原卡，此商品 SKU 待核对。',sku_card_not_found:'未找到此原卡，本次未给它绑定其他同名商品。',sku_identity_changed:'商品与所选原卡不一致，本次 SKU 采集已停止。',sku_entry_unavailable:'未找到此商品可读取的规格入口。',sku_layout_unrecognized:'规格窗口暂未识别，本商品 SKU 未采集完成。',sku_backup_failed:'SKU 保存前的备份校验失败，原有数据保留。',sku_evidence_or_save_failed:'本商品规格证据未通过校验或保存，已有记录保留。'};
  const failureOutcome=[latest,batchOutcome].filter(job=>job&&['failed','partial','manual_review','interrupted','needs_login','needs_browser','needs_url','cancelled','not_started','pending'].includes(job.status)&&!(capture?.status==='complete'&&Number.isFinite(captured)&&Number.isFinite(ended(job))&&captured>ended(job))).sort((a,b)=>(Number.isFinite(ended(b))?ended(b):0)-(Number.isFinite(ended(a))?ended(a):0))[0];
  const reason=failureOutcome?.reason||failureOutcome?.recovery_reason;
- const failure=failureOutcome?(failureOutcome.message||failures[reason]||(failureOutcome.status==='needs_login'?failures.login_required:failureOutcome.status==='needs_browser'?failures.connection_required:'本商品 SKU 尚未采集完成，可以重试。')):'';
+ const failure=failureOutcome?(loginFailure(reason,failureOutcome.status)||failureOutcome.message||failures[reason]||(failureOutcome.status==='needs_browser'?failures.connection_required:'本商品 SKU 尚未采集完成，可以重试。')):'';
  const pipelineActive=pipeline&&(['queued','running','validating','host_claiming','awaiting_browser'].includes(pipeline.status)||pipeline.host_attempt_open===true||pipeline.host_status_unavailable===true)?pipeline:null;
  const validating=active?.status==='validating'||active?.progress?.stage==='sku_validation'||pipelineActive?.progress?.stage==='sku_validation';
  return {capture,coverage:skuCoverage(capture),active,latest,failure,failureIsHistorical:!!failureOutcome&&failureOutcome===batchOutcome&&!pipelineActive,pipelineActive,validating,stale:!!capture&&Number.isFinite(observed)&&Number.isFinite(captured)&&captured<observed,eligible:skuEligible(row)&&data?.sku_eligibility?.eligible!==false};
@@ -44,7 +46,7 @@ export function skuSummaryText(summary,{standalone=false}={}){
  const reasons={sku_stage_failed_requires_review:'规格采集发生异常，已保存结果保留。',sku_backup_failed:'保存前的备份校验失败，已保存结果保留。',sku_browser_connection_closed:'Chrome 连接已结束。',sku_browser_process_failed:'浏览器采集程序未正常完成。',sku_browser_process_interrupted:'浏览器采集过程已中断。',sku_browser_receipt_missing:'未取得规格采集完成记录。',login_required:'请在原 Chrome 登录拼多多后重试。',connection_required:'请在 Chrome 允许本机采集连接后重试。',access_restricted:'请在 Chrome 完成人工验证后重试。',operator_cancelled:'本次规格采集已取消。',source_changed:'店铺页面发生变化，规格采集已停止。',browser_operation_failed:'浏览器连接或页面操作中断。',browser_dialog:'请先处理 Chrome 中的提示窗口后重试。',sku_identity_changed:'商品或店铺身份不符，规格采集已停止。',sku_return_failed:'未能返回店铺页面，后续规格采集已停止。'};
  const fallback={needs_login:reasons.login_required,needs_browser:reasons.connection_required,needs_url:'请更新本店分享链接后重试。',cancelled:reasons.operator_cancelled,pending:'规格采集尚未开始。',not_started:'规格采集尚未开始。',interrupted:'规格采集已中断，已保存结果保留。'};
  const message=typeof summary.message==='string'?summary.message.trim():'';
- const stopMessage=typeof summary.stop_message==='string'?summary.stop_message.trim():'';
+ const stopMessage=loginFailure(summary.reason,summary.status)||(typeof summary.stop_message==='string'?summary.stop_message.trim():'');
  if(!Number.isInteger(summary.total)){
   const incomplete=['partial','failed','manual_review','interrupted','needs_login','needs_browser','needs_url','cancelled','pending','not_started'];
   if(!incomplete.includes(summary.status))return '';

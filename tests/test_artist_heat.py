@@ -218,6 +218,11 @@ class ArtistHeatTests(unittest.TestCase):
         self.assertEqual(before, hashes(self.project))
 
     def test_existing_lock_not_automatically_recovered(self):
+        # Initialize the permanent OS gate before the immutable byte comparison.
+        # Acquiring this gate must preserve even a nonempty sentinel verbatim.
+        gate = self.project / 'reports/.project_maintenance.lock'
+        gate.parent.mkdir(parents=True)
+        gate.write_bytes(b'SYNTHETIC maintenance sentinel remains unchanged')
         folder = self.project / 'state/artist_heat'
         folder.mkdir(parents=True)
         lock = folder / '.import.lock'

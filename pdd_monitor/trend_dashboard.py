@@ -7,6 +7,7 @@ from .trend_signals import build_trend_signals
 from .trend_decisions import build_decision_queries, PROTOCOL
 from .trend_backtest import build_backtest_queries
 from .trend_forecast import build_forecast_queries
+from .trend_nextday import build_nextday_queries
 
 
 def build_trend_queries(queries, project):
@@ -32,6 +33,7 @@ def build_trend_queries(queries, project):
     exported.update(build_decision_queries({**queries, **exported}, project))
     exported.update(build_backtest_queries({**queries, **exported}, project))
     exported.update(build_forecast_queries(queries))
+    exported.update(build_nextday_queries(queries, project))
     return exported
 
 

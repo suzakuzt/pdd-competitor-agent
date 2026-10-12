@@ -32,6 +32,19 @@ STATE_DIRS = ('competitors', 'new_arrivals', 'profit_lab', 'artist_research', 'a
 TABLES = ('shops', 'runs', 'observations', 'candidate_groups', 'group_members', 'image_tasks',
           'validation_runs', 'images.assets', 'images.source_links')
 PRIVATE_KEYS = {'ownertoken', 'accesstoken', 'refreshtoken', 'apikey', 'password', 'cookies', 'authorization', 'credentials'}
+# Only the current fixed backup factory subprocess can populate these leases.
+# Nothing on disk is a cache authority, and each executing apply consumes once.
+_LIVE_BACKUP_AUDITS = {}
+
+
+class _BackupAuditLease:
+    __slots__ = ('workspace', 'prepared_file', 'content_audit', 'release_controller')
+
+    def __init__(self, workspace, prepared_file, content_audit, release_controller):
+        self.workspace = workspace
+        self.prepared_file = prepared_file
+        self.content_audit = content_audit
+        self.release_controller = release_controller
 
 
 class ReleaseError(ValueError):
@@ -215,25 +228,40 @@ def worker(project, action, payload):
     return response['result']
 
 
-def verify_backup(backup):
+def _archive_module():
+    if __package__:
+        from . import restic_backup
+    elif __name__ != '__main__':
+        from scripts import restic_backup
+    else:
+        import restic_backup
+    return restic_backup
+
+
+def verify_backup(backup, *, verify_archive_content=True, content_audit=None):
     manifest = read(backup / 'manifest.json')
     require(manifest.get('status') == 'complete' and all(manifest.get(k) is True for k in ('source_unchanged', 'backup_validation_ok', 'restore_validation_ok')), 'Paired backup has not passed validation and restore')
     require(manifest.get('files') == manifest.get('source_before') == manifest.get('source_after') and
             all(name in manifest['files'] for name in (*DATABASES, 'schema.sql')), 'Incomplete paired-backup inventory')
     version = manifest.get('format_version', 1)
     require(version in (1, 2), 'Unsupported paired-backup format')
+    require(content_audit is None or version == 2, 'Current archive audit cannot authorize a legacy backup')
     checked_files = manifest['files']
     if version == 2:
         expected_materialized = {name: manifest['files'][name] for name in (*DATABASES, 'schema.sql')}
         require(manifest.get('materialized_files') == expected_materialized and
                 manifest.get('restore_scope') == 'paired_databases_and_schema', 'Invalid v2 materialized inventory')
-        if __package__:
-            from .restic_backup import verify_archive
-        elif __name__ != '__main__':
-            from scripts.restic_backup import verify_archive
-        else:
-            from restic_backup import verify_archive
-        verify_archive(Path(manifest['source_project']), manifest.get('archive'), manifest['files'])
+        if verify_archive_content:
+            module = _archive_module()
+            if content_audit is None:
+                module.verify_archive(Path(manifest['source_project']), manifest.get('archive'), manifest['files'])
+            else:
+                module.verify_archive(Path(manifest['source_project']), manifest.get('archive'), manifest['files'],
+                                      content_audit=content_audit, backup_manifest=backup / 'manifest.json')
+        # prepare may defer only the v2 archived-source read to its final
+        # successful boundary. Its independent paired copies are still fully
+        # verified here before rehearsal. No ready receipt exists until that
+        # final complete archive check passes. v1 always checks its full files.
         checked_files = expected_materialized
     ordinary_directory_path(backup)
     checked_directories = {backup}
@@ -383,6 +411,7 @@ def windows_path_preflight(project, workspace, input_names=(), *, windows=None):
 def prepare(project, snapshot, expected_sha256, shop_id, workspace, *, image_archive=None, image_queue=None, detail_note=None,
             incremental_backup=False):
     started = time.perf_counter()
+    release_controller = fingerprint(Path(__file__))
     timings = {}
     project, snapshot, workspace = (Path(v).expanduser().resolve() for v in (project, snapshot, workspace))
     validate_project(project, workspace)
@@ -413,18 +442,34 @@ def prepare(project, snapshot, expected_sha256, shop_id, workspace, *, image_arc
     attempt.mkdir()
     baseline_db, baseline_state, baseline_code = db_hashes(project), public_state(project), code_inventory(project)
     write_new(attempt / 'started.json', {'at': now(), 'business_databases': baseline_db, 'public_state': baseline_state, 'code': baseline_code,
-                                      'windows_path_budget': path_budget})
+                                      'windows_path_budget': path_budget, 'release_controller': release_controller})
     backup, recovery = attempt / 'paired_backup', attempt / 'recovery_project'
     command = [sys.executable, '-B', '-X', 'utf8', str(project / 'scripts/backup_store.py'), '--project', str(project),
                '--output', str(backup), '--retain-restore', str(recovery)]
     if incremental_backup:
-        command.append('--incremental')
+        command.extend(('--incremental', '--return-content-audit'))
     stage_started = time.perf_counter()
     completed = subprocess.run(command, text=True, encoding='utf-8', capture_output=True, timeout=900)
     require(completed.returncode == 0, 'Original paired-backup program failed; partial backup retained')
+    content_audit = None
+    if incremental_backup:
+        # This one stdout comes directly from the fixed, byte-bound factory we
+        # just executed. Never bind a payload obtained from a file or caller.
+        require(code_inventory(project) == baseline_code and fingerprint(Path(__file__)) == release_controller,
+                'Backup factory or release controller changed during execution')
+        try:
+            summary = json.loads(completed.stdout)
+        except (ValueError, TypeError):
+            raise ReleaseError('Original paired-backup factory returned invalid output') from None
+        require(isinstance(summary, dict) and summary.get('ok') is True,
+                'Original paired-backup factory did not confirm success')
+        if 'content_audit' in summary:
+            content_audit = _archive_module().bind_current_factory_audit(summary['content_audit'], project, backup)
+        # A legacy factory without this opt-in output retains full archive reads.
     timings['backup_and_restore_seconds'] = round(time.perf_counter() - stage_started, 3)
     stage_started = time.perf_counter()
-    manifest = verify_backup(backup)
+    manifest = verify_backup(backup, verify_archive_content=False)
+    backup_manifest = fingerprint(backup / 'manifest.json')
     require(Path(manifest['source_project']).resolve() == project and all(manifest['files'][k] == baseline_db[k] for k in DATABASES), 'Paired backup belongs to another baseline')
     require(manifest.get('validator_source_sha256') == baseline_code['pdd_monitor/validation.py']['sha256'],
             'Restore was not validated by the rehearsed project validator')
@@ -449,28 +494,39 @@ def prepare(project, snapshot, expected_sha256, shop_id, workspace, *, image_arc
     require(all(preservation.values()), 'Rehearsal altered an old row or image')
     require(after['runs']['count'] == before['runs']['count'] + 1 and after['observations']['count'] == before['observations']['count'] + result['new_run']['cards'], 'Rehearsal produced unexpected extra records')
     before_duplicate = db_hashes(recovery)
-    duplicate = worker(recovery, 'import_validate', payload)
-    require(duplicate['import']['status'] == 'duplicate' and db_hashes(recovery) == before_duplicate, 'Rehearsal replay is not byte-idempotent')
+    # Replay still runs the immutable importer (including auxiliary-evidence
+    # consistency checks). Identical paired DB bytes retain the preceding full
+    # validation proof; validating their entire history again adds no evidence.
+    duplicate = worker(recovery, 'import_only', payload)
+    require(duplicate['status'] == 'duplicate' and db_hashes(recovery) == before_duplicate, 'Rehearsal replay is not byte-idempotent')
     timings['rehearsal_seconds'] = round(time.perf_counter() - stage_started, 3)
     stage_started = time.perf_counter()
     require(public_state(recovery) == baseline_state, 'Rehearsal moved fixed baselines or settings')
     require(db_hashes(project) == baseline_db and public_state(project) == baseline_state and code_inventory(project) == baseline_code, 'Source project changed during rehearsal; prepare a new baseline')
-    verify_backup(backup)
+    final_manifest = (verify_backup(backup) if content_audit is None else
+                      verify_backup(backup, content_audit=content_audit))
+    require(final_manifest == manifest and fingerprint(backup / 'manifest.json') == backup_manifest,
+            'Backup manifest changed during rehearsal')
     require(all(fingerprint(path) == intent['input_hashes'][name] for name, path in inputs.items()), 'Input changed during rehearsal')
+    require(fingerprint(Path(__file__)) == release_controller, 'Release controller changed during preparation')
     timings['final_preflight_seconds'] = round(time.perf_counter() - stage_started, 3)
     timings['total_seconds'] = round(time.perf_counter() - started, 3)
     write_new(attempt / 'capture_integrity.json', integrity)
     write_new(attempt / 'rehearsal.json', {'ok': True, 'result': result, 'preserved_old_rows': preservation, 'duplicate_db_bytes_unchanged': True,
                                          'new_counts': {k: v['count'] for k, v in after.items()}, 'recovery_database_sha256': before_duplicate})
     ready = {**intent, 'status': 'prepared', 'attempt': attempt.relative_to(workspace).as_posix(),
-             'backup_manifest': fingerprint(backup / 'manifest.json'), 'baseline_rows': fingerprint(attempt / 'baseline_rows.json'),
+             'backup_manifest': backup_manifest, 'baseline_rows': fingerprint(attempt / 'baseline_rows.json'),
              'rehearsal': fingerprint(attempt / 'rehearsal.json'), 'baseline_database': baseline_db,
              'protected_public_state': baseline_state, 'protected_code': baseline_code,
+             'release_controller': release_controller,
              'run_id': result['import']['run_id'], 'source_relative': 'sources/release_' + expected_sha256[:24],
              'snapshot_status': result['new_run']['status'], 'source_files_public_only': True,
              'validated_restore_reused': True, 'timings': timings,
              'business_databases_written': False, 'tracking_changed': False, 'dashboard_built': False}
     write_new(workspace / 'prepared.json', ready)
+    if content_audit is not None:
+        _LIVE_BACKUP_AUDITS[str(workspace)] = _BackupAuditLease(str(workspace),
+            fingerprint(workspace / 'prepared.json'), content_audit, release_controller)
     return ready
 
 
@@ -481,9 +537,16 @@ def import_payload(source, prepared):
     return result
 
 
-def read_prepared(workspace, *, verify_backup_files=True):
+def read_prepared(workspace, *, verify_backup_files=True, verify_source_files=True, _content_audit=None):
     workspace = Path(workspace).resolve()
     prepared = read(workspace / 'prepared.json')
+    if prepared.get('release_controller') is not None:
+        require(prepared['release_controller'] == fingerprint(Path(__file__)),
+                'Release controller changed after preparation')
+    else:
+        # Legacy receipts have no controller binding. They remain recoverable
+        # through complete verification, never through the temporary fast proof.
+        require(_content_audit is None, 'Legacy prepared receipt requires complete archive verification')
     project = Path(prepared['project']).resolve()
     validate_project(project, workspace)
     attempt = (workspace / prepared['attempt']).resolve()
@@ -491,11 +554,31 @@ def read_prepared(workspace, *, verify_backup_files=True):
     require(fingerprint(attempt / 'baseline_rows.json') == prepared['baseline_rows'] and
             fingerprint(attempt / 'rehearsal.json') == prepared['rehearsal'], 'Rehearsal/baseline receipt changed')
     require(fingerprint(attempt / 'paired_backup/manifest.json') == prepared['backup_manifest'], 'Backup manifest changed')
-    # Full backup bytes are checked at the external and final pre-import
-    # boundaries. Lock entry can reuse that proof for receipt/source checks.
-    manifest = verify_backup(attempt / 'paired_backup') if verify_backup_files else read(attempt / 'paired_backup/manifest.json')
+    # Executing apply performs the full backup and old-source content check once,
+    # after copying its inputs and immediately before import. Metadata, reviewed
+    # receipt hashes, code, state and sealed inputs are always rechecked. A dry
+    # run keeps the complete content check and cannot authorize a later write.
+    backup = attempt / 'paired_backup'
+    manifest = (verify_backup(backup) if _content_audit is None else
+                verify_backup(backup, content_audit=_content_audit)) if verify_backup_files else read(backup / 'manifest.json')
+    if not verify_backup_files:
+        ordinary_directory_path(backup)
+        # Reject a replaced/linked paired copy even before creating commit intent.
+        # This is a path identity check, not a substitute for the final byte check.
+        checked_files = manifest.get('materialized_files') if manifest.get('format_version') == 2 else manifest['files']
+        require(isinstance(checked_files, dict) and all(name in checked_files for name in (*DATABASES, 'schema.sql')),
+                'Incomplete paired-backup inventory')
+        for name in checked_files:
+            relative = PurePosixPath(name)
+            require(not relative.is_absolute() and '..' not in relative.parts and ':' not in name and '\\' not in name,
+                    'Backup inventory path is unsafe')
+            path = backup / name
+            ordinary_directory_path(path.parent)
+            regular(path)
+            require(path.stat().st_nlink == 1, 'Backup files must be independent copies, not hard links')
+            require(path.resolve().is_relative_to(backup), 'Backup file escaped inventory')
     for name, expected in manifest['source_before'].items():
-        if name not in DATABASES:
+        if name not in DATABASES and (verify_source_files or name == 'schema.sql'):
             require(fingerprint(project / name) == expected, 'An original source/schema changed after backup')
     require(public_state(project) == prepared['protected_public_state'] and code_inventory(project) == prepared['protected_code'], 'Protected business state or importer changed; obtain a new backup/rehearsal')
     for name, value in prepared['input_paths'].items():
@@ -504,6 +587,7 @@ def read_prepared(workspace, *, verify_backup_files=True):
 
 
 def check(workspace):
+    _LIVE_BACKUP_AUDITS.pop(str(Path(workspace).resolve()), None)
     workspace, project, attempt, prepared = read_prepared(workspace)
     require(db_hashes(project) == prepared['baseline_database'], 'Business databases changed after backup; explicit apply recovery or new preparation required')
     return {'status': 'preflight_passed', 'run_id': prepared['run_id'], 'shop_id': prepared['shop_id'],
@@ -547,12 +631,40 @@ def job_matches(project, job_id, prepared):
     return status
 
 
-def verify_committed(project, attempt, prepared):
+def verify_committed(project, attempt, prepared, *, same_validation=None):
     rehearsal = read(attempt / 'rehearsal.json')
     before = read(attempt / 'baseline_rows.json')
-    result = worker(project, 'validate_run', {'run_id': prepared['run_id'], 'snapshot': prepared['snapshot_path'], 'shop_id': prepared['shop_id']})
+    proof = same_validation.get('same_process_validation') if isinstance(same_validation, dict) else None
+    if proof is not None and prepared.get('release_controller') is not None:
+        # Only the result returned by the just-completed worker is supplied here.
+        # No persisted receipt is accepted as a validation cache on recovery.
+        require(isinstance(proof, dict) and proof.get('format_version') == 1,
+                'Invalid same-process validation proof')
+        binding = proof.get('binding')
+        require(isinstance(binding, dict) and binding.get('project') == str(project.resolve()) and
+                binding.get('run_id') == prepared['run_id'] and binding.get('shop_id') == prepared['shop_id'] and
+                binding.get('snapshot_sha256') == prepared['snapshot_sha256'] and
+                binding.get('protected_code') == prepared['protected_code'] and
+                binding.get('protected_public_state') == prepared['protected_public_state'] and
+                binding.get('release_validator_sha256') == prepared['release_controller']['sha256'] and
+                prepared['release_controller'] == fingerprint(Path(__file__)),
+                'Same-process validation belongs to different release evidence')
+        require(binding.get('database') == db_hashes(project),
+                'Business databases changed after same-process validation')
+        require((same_validation.get('run_validation') or {}).get('ok') is True and
+                (same_validation.get('global_validation') or {}).get('ok') is True,
+                'Same-process full validation did not pass')
+        require(public_state(project) == binding['protected_public_state'] and
+                code_inventory(project) == binding['protected_code'],
+                'Protected state or validator changed after same-process validation')
+        after = proof.get('row_baseline')
+        require(isinstance(after, dict) and set(after) == set(TABLES),
+                'Incomplete same-process row preservation audit')
+        result = {key: value for key, value in same_validation.items() if key != 'same_process_validation'}
+    else:
+        result = worker(project, 'validate_run', {'run_id': prepared['run_id'], 'snapshot': prepared['snapshot_path'], 'shop_id': prepared['shop_id']})
+        after = row_baseline(project)
     require(result['new_run'] == rehearsal['result']['new_run'], 'Committed evidence differs from rehearsal')
-    after = row_baseline(project)
     require(all(preserved(before, after).values()) and {k: v['count'] for k, v in after.items()} == rehearsal['new_counts'], 'Old rows changed or unexpected records were added; manual review required')
     require(public_state(project) == prepared['protected_public_state'], 'Business state changed during import')
     return result
@@ -560,13 +672,29 @@ def verify_committed(project, attempt, prepared):
 
 def apply(workspace, job_id, *, execute=False):
     started = time.perf_counter()
-    workspace, project, attempt, prepared = read_prepared(workspace)
+    stage_started, timings = started, {}
+    audit_key = str(Path(workspace).resolve())
+    lease = _LIVE_BACKUP_AUDITS.pop(audit_key, None)
+    content_audit = None
+    if execute and lease is not None:
+        require(type(lease) is _BackupAuditLease and lease.workspace == audit_key and
+                fingerprint(Path(audit_key) / 'prepared.json') == lease.prepared_file and
+                fingerprint(Path(__file__)) == lease.release_controller,
+                'Prepared release changed after current backup factory validation')
+        content_audit = lease.content_audit
+    workspace, project, attempt, prepared = read_prepared(workspace,
+        verify_backup_files=not execute, verify_source_files=not execute)
+    timings['entry_receipt_check_seconds'] = round(time.perf_counter() - stage_started, 3)
     require(isinstance(job_id, str) and re.fullmatch(r'capture_[0-9a-f]{32}', job_id), 'Explicit capture-control job ID required')
     status = job_matches(project, job_id, prepared)
     source = (project / prepared['source_relative']).resolve()
     regular(project / 'sources', directory=True)
     require(prepared['source_relative'] == 'sources/release_' + prepared['snapshot_sha256'][:24] and source.is_relative_to(project / 'sources'), 'Publish source escapes its deterministic directory')
     if (workspace / 'finished.json').exists():
+        if execute:
+            # Even a read-only replay fully checks the retained release evidence.
+            _, _, _, checked = read_prepared(workspace)
+            require(checked == prepared, 'Prepared release changed during replay')
         finished = read(workspace / 'finished.json')
         require(finished['job_id'] == job_id and status.get('run_id') == prepared['run_id'] and status.get('accepted_into_history'), 'Finish receipt no longer matches the public journal')
         return {**finished, 'status': 'already_finished', 'production_writes': False}
@@ -581,8 +709,9 @@ def apply(workspace, job_id, *, execute=False):
         return {'status': 'preflight_passed', 'next_action': 'finish_existing_import' if exists else 'import_then_finish',
                 'run_id': prepared['run_id'], 'shop_id': prepared['shop_id'], 'production_writes': False}
     with release_lock(project):
+        stage_started = time.perf_counter()
         # Recheck after acquiring the process lock; crash releases the OS lock.
-        _, _, _, locked_prepared = read_prepared(workspace, verify_backup_files=False)
+        _, _, _, locked_prepared = read_prepared(workspace, verify_backup_files=False, verify_source_files=False)
         require(locked_prepared == prepared, 'Prepared release changed while acquiring the lock')
         status = job_matches(project, job_id, prepared)
         exists = worker(project, 'find_run', {'run_id': prepared['run_id']})
@@ -593,21 +722,33 @@ def apply(workspace, job_id, *, execute=False):
             write_new(workspace / 'commit_intent.json', {'at': now(), 'job_id': job_id, 'run_id': prepared['run_id'], 'snapshot_sha256': prepared['snapshot_sha256']})
         else:
             require(read(workspace / 'commit_intent.json')['job_id'] == job_id, 'Release belongs to another job')
+        timings['locked_preflight_seconds'] = round(time.perf_counter() - stage_started, 3)
+        stage_started = time.perf_counter()
         for name, path in prepared['input_paths'].items():
             copy_exact(Path(path), source / name)
         require(all(fingerprint(source / name) == digest for name, digest in prepared['input_hashes'].items()), 'Published source differs from sealed input')
         exists = worker(project, 'find_run', {'run_id': prepared['run_id']})
+        timings['input_copy_seconds'] = round(time.perf_counter() - stage_started, 3)
+        stage_started = time.perf_counter()
         # Recheck every backup byte after input copying, at the last boundary
         # before import/finish; a changed backup can never authorize publication.
-        _, _, _, checked = read_prepared(workspace)
+        _, _, _, checked = read_prepared(workspace, _content_audit=content_audit)
         require(checked == prepared, 'Prepared release changed during publication')
         require(all(fingerprint(source / name) == digest for name, digest in prepared['input_hashes'].items()),
                 'Published source changed during final preflight')
+        timings['final_content_preflight_seconds'] = round(time.perf_counter() - stage_started, 3)
+        imported = None
+        stage_started = time.perf_counter()
         if not exists:
             require(db_hashes(project) == prepared['baseline_database'], 'Business databases changed after backup; explicit apply recovery or new preparation required')
-            imported = worker(project, 'import_validate', import_payload(source, prepared))
+            imported = worker(project, 'import_validate', {**import_payload(source, prepared),
+                              'audit': prepared.get('release_controller') is not None})
             require(imported['import']['run_id'] == prepared['run_id'], 'Unexpected import result')
-        result = verify_committed(project, attempt, prepared)
+        timings['import_and_full_validation_seconds'] = round(time.perf_counter() - stage_started, 3)
+        stage_started = time.perf_counter()
+        result = verify_committed(project, attempt, prepared, same_validation=imported)
+        timings['committed_evidence_check_seconds'] = round(time.perf_counter() - stage_started, 3)
+        stage_started = time.perf_counter()
         if not (workspace / 'committed.json').exists():
             write_new(workspace / 'committed.json', {'status': 'imported_pending_finish', 'at': now(), 'run_id': prepared['run_id'],
                 'job_id': job_id, 'validation': result, 'database_hashes': db_hashes(project), 'dashboard_built': False})
@@ -617,11 +758,12 @@ def apply(workspace, job_id, *, execute=False):
             status = worker(project, 'finish', {'job_id': job_id, 'run_id': prepared['run_id']})
         require(status.get('accepted_into_history') is True and status.get('run_id') == prepared['run_id'], 'Job finish did not confirm the exact imported run')
         require(db_hashes(project) == before_finish and public_state(project) == prepared['protected_public_state'], 'Finishing changed business databases or protected state')
+        timings['receipt_and_finish_seconds'] = round(time.perf_counter() - stage_started, 3)
         finished = {'status': 'finished', 'ok': True, 'at': now(), 'job_id': job_id, 'run_id': prepared['run_id'], 'shop_id': prepared['shop_id'],
             'snapshot_sha256': prepared['snapshot_sha256'], 'snapshot_status': prepared['snapshot_status'],
             'source_directory': str(source), 'new_run': result['new_run'], 'journal': status,
             'old_rows_and_images_preserved': True, 'fixed_baselines_and_settings_preserved': True,
-            'timings': {'apply_seconds': round(time.perf_counter() - started, 3)},
+            'timings': {**timings, 'apply_seconds': round(time.perf_counter() - started, 3)},
             'dashboard_built': False, 'production_writes': True, 'private_credentials_read_by_this_script': False}
         write_new(workspace / 'finished.json', finished)
         return finished
@@ -666,13 +808,32 @@ def worker_main(project, action, payload):
     if action == 'find_run':
         with closing(_connect_readonly(project / 'data')) as con:
             return con.execute('SELECT 1 FROM runs WHERE run_id=?', (payload['run_id'],)).fetchone() is not None
+    if action == 'import_only':
+        return import_snapshot(project / 'data', payload['snapshot'], payload.get('image_archive'),
+                               payload.get('image_queue'), payload.get('detail_note'))
     if action in ('import_validate', 'validate_run'):
         imported = import_snapshot(project / 'data', payload['snapshot'], payload.get('image_archive'), payload.get('image_queue'), payload.get('detail_note')) if action == 'import_validate' else None
         run_id = imported['run_id'] if imported else payload['run_id']
+        audit = action == 'import_validate' and payload.get('audit') is True
+        if audit:
+            binding = {'project': str(project), 'run_id': run_id, 'shop_id': payload['shop_id'],
+                       'snapshot_sha256': fingerprint(payload['snapshot'])['sha256'],
+                       'database': db_hashes(project), 'protected_code': code_inventory(project),
+                       'protected_public_state': public_state(project),
+                       'release_validator_sha256': fingerprint(Path(__file__))['sha256']}
         one, all_rows = validate_store_scopes(project / 'data', run_id)
         require(one.get('ok') and all_rows.get('ok'), 'Run/global validation failed')
-        return {'import': imported, 'run_validation': one, 'global_validation': all_rows,
-                'new_run': imported_evidence(project, run_id, payload['snapshot'], payload['shop_id'])}
+        result = {'import': imported, 'run_validation': one, 'global_validation': all_rows,
+                  'new_run': imported_evidence(project, run_id, payload['snapshot'], payload['shop_id'])}
+        if audit:
+            baseline = row_baseline(project)
+            require(db_hashes(project) == binding['database'] and code_inventory(project) == binding['protected_code'] and
+                    public_state(project) == binding['protected_public_state'] and
+                    fingerprint(payload['snapshot'])['sha256'] == binding['snapshot_sha256'] and
+                    fingerprint(Path(__file__))['sha256'] == binding['release_validator_sha256'],
+                    'Release evidence changed during full validation audit')
+            result['same_process_validation'] = {'format_version': 1, 'binding': binding, 'row_baseline': baseline}
+        return result
     raise ReleaseError('Unsupported internal action')
 
 

@@ -58,6 +58,12 @@ def build_portfolio_arrivals(project, runs, observations):
 
 
 def start_shop_tracking(project, runs, observations, shop_id, started_at):
+    from .protected_state_lock import protected_state_lock as maintenance_lock
+    with maintenance_lock(project, blocking=False):
+        return _start_shop_tracking_locked(project, runs, observations, shop_id, started_at)
+
+
+def _start_shop_tracking_locked(project, runs, observations, shop_id, started_at):
     if not re.fullmatch(r'shop_[0-9a-f]{24}', shop_id):
         raise ValueError('Use an observed shop_id from competitor-list')
     configs, _ = _read_configs(project)

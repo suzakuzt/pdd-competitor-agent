@@ -177,7 +177,9 @@ def record_verified_intake(project, evidence_path, original_url, expected_shop_i
                'pending_target_rewritten': False, 'tracking_changed': False}
     receipt_digest = hashlib.sha256(json.dumps(receipt, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')).hexdigest()
     destination = root / (receipt_digest + '.json')
-    with lock(root / '.intake.lock'):
+    from pdd_monitor.protected_state_lock import protected_state_lock as maintenance_lock
+    # Gate precedes intake lock; register_target reenters the same thread gate.
+    with maintenance_lock(project, blocking=False), lock(root / '.intake.lock'):
         existing = []
         for path in sorted((project / 'state/competitors/targets').glob('*.json')):
             ordinary(path)

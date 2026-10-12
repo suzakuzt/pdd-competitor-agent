@@ -1,0 +1,15 @@
+.pdd-studio .collection-workspace { display: grid; gap: 20px; }
+.pdd-studio .collection-workspace-panel { min-width: 0; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); }
+.pdd-studio .collection-workspace-panel > summary { padding: 17px 20px; cursor: pointer; color: var(--text); }
+.pdd-studio .collection-workspace-panel > summary strong { font-size: 14px; font-weight: 600; }
+.pdd-studio .collection-workspace-panel > summary span { margin-left: 14px; color: var(--secondary); font-size: 12px; }
+.pdd-studio .collection-workspace-panel > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 12px; }
+.pdd-studio .collection-workspace-panel-body { padding: 0 16px 16px; }
+.pdd-studio .collection-workspace-current { scroll-margin-top: 90px; }
+.pdd-studio .collection-workspace-panel-body > :last-child { margin-bottom: 0; }
+@media (max-width: 640px) {
+ .pdd-studio .collection-workspace { gap: 14px; }
+ .pdd-studio .collection-workspace-panel > summary { padding: 14px; }
+ .pdd-studio .collection-workspace-panel > summary span { display: block; margin: 6px 0 0 17px; }
+ .pdd-studio .collection-workspace-panel-body { padding: 0 10px 10px; }
+}

@@ -248,7 +248,8 @@ class IabRequestTests(unittest.TestCase):
             server = ThreadingHTTPServer(address, handler)
             servers.append(server); server_ready.set(); return server
         class Stub:
-            def __init__(self, *args, **kwargs): pass
+            def __init__(self, project, *args, **kwargs):
+                self.project = Path(project)
         with ExitStack() as stack:
             for name in ('artist_heat_service.ArtistHeatService', 'profit_service.ProfitService',
                          'agent_service.AgentService', 'competitor_service.CompetitorService'):

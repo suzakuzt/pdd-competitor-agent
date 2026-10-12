@@ -2,6 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {skuSummaryText,latestCollectionJob} from '../src/content/dashboard/sku-model.js';
 
+test('terminal login explanations override stale wait messages for counted and uncounted SKU summaries',()=>{
+ for(const counters of [{},{total:3,completed:1,failed:1,remaining:1}]){
+  const timeout=skuSummaryText({status:'needs_login',reason:'login_wait_timeout',message:'等待扫码登录，登录成功后将自动继续采集',stop_message:'等待登录',...counters});
+  assert.match(timeout,/等待扫码登录已超时，本次任务已停止重试，不会自动继续/);assert.doesNotMatch(timeout,/登录成功后将自动继续|停止原因：等待登录/);
+  const old=skuSummaryText({status:'needs_login',reason:'login_required',message:'等待登录',...counters});
+  assert.match(old,/本次任务已结束，不会自动继续/);assert.doesNotMatch(old,/等待登录/);
+ }
+});
+
 test('SKU stage exception without counters preserves its failure and explanation',()=>{
  const result=skuSummaryText({status:'manual_review',reason:'sku_stage_failed_requires_review',message:'全店数据已入库；后续 SKU 采集未完成，已保存规格保留。'});
  assert.match(result,/SKU 未完成/);assert.doesNotMatch(result,/全店已完成/);

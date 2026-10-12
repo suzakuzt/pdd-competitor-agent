@@ -1,5 +1,6 @@
 """Daily canonical views over immutable observations. No writes or title merging."""
 from .sales_metrics import SALES_METRIC_LABELS, same_sales_metric
+from .interest_metrics import INTEREST_FIELDS
 
 from collections import Counter, defaultdict
 from copy import deepcopy
@@ -13,6 +14,7 @@ from .monitoring_cohorts import monitoring_evidence
 from .warehouse_focus import CATEGORIES, _category, _yipin, build_focus_queries
 from .warehouse_discovery import DISCOVERY_LIMITATIONS, build_discovery_evidence, discovery_counts
 from .warehouse_display_history import build_display_history_query
+from .warehouse_new_clues import build_new_clue_queries
 
 LIMITATIONS = [
     '北京时间按采集结束日期归档；每天每店选择最新完整且有结束边界的一轮，无完整轮时明确展示部分轮。',
@@ -79,6 +81,7 @@ def build_daily_warehouse(runs, observations, arrivals=(), summaries=(), *, disc
                           is_complete=_complete(run), category=_category(row), yipin_value=_yipin(row),
                           **monitor[row['observation_id']])
             record.update(discovery[row['observation_id']])
+            record.update({key: row.get(key) for key in INTEREST_FIELDS})
             records.append(record)
             point = {**record, 'cumulative_yipin': sales if time['valid'] else None,
                      'display_price_yuan': price['fen'] / 100 if price['fen'] is not None and time['valid'] else None,
@@ -125,6 +128,7 @@ def build_daily_warehouse(runs, observations, arrivals=(), summaries=(), *, disc
                         identity_basis='verified_goods_id' if reliable else 'independent_card', archived_anchor=True, **meta)
         archived.update(category=_category(row), yipin_value=_yipin(row), is_complete=_complete(run),
                         **discovery[row['observation_id']])
+        archived.update({key: row.get(key) for key in INTEREST_FIELDS})
         watch_records.append(archived)
     return {'warehouse_days': days, 'warehouse_records': records, 'warehouse_watch_records': watch_records,
             'warehouse_tracks': list(tracks.values()), 'warehouse_points': points}
@@ -163,4 +167,5 @@ def build_warehouse_queries(queries):
                          'code': 'from pdd_monitor.daily_warehouse import build_daily_warehouse\nrows = build_daily_warehouse(runs, observations, new_arrival_items, new_arrival_summary)[' + repr(key) + ']'}]}
     exported.update(build_focus_queries(queries, discovery=discovery))
     exported.update(build_display_history_query({**queries, **exported}))
+    exported.update(build_new_clue_queries(queries, discovery=discovery))
     return exported

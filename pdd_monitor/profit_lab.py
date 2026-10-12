@@ -425,6 +425,12 @@ def _write_new(path, raw):
 
 
 def save_trial(project, payload, expected_revision):
+    from .protected_state_lock import protected_state_lock as maintenance_lock
+    with maintenance_lock(project, blocking=False):
+        return _save_trial_locked(project, payload, expected_revision)
+
+
+def _save_trial_locked(project, payload, expected_revision):
     expected = _revision_number(expected_revision)
     normal = _trial(payload, require_identity=True)
     if 'revision' in payload and _revision_number(payload['revision']) != expected:

@@ -50,14 +50,16 @@ class TrackingTests(unittest.TestCase):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             code, result = service.status(job)
-            if result['status'] != 'running' and not service.busy:
+            if result['status'] not in ('queued', 'running'):
                 self.assertEqual(code, 200)
                 return result
             time.sleep(.005)
         self.fail('Test publisher did not finish')
 
     def service(self, publisher=None):
-        return CompetitorService(self.root, publisher or (lambda _: {'status': 'built'}), lambda _: self.runs)
+        service = CompetitorService(self.root, publisher or (lambda _: {'status': 'built'}), lambda _: self.runs)
+        self.addCleanup(service.close)
+        return service
 
     def payload(self, status='enabled', revision=0):
         return {'target_id': self.a['target_id'], 'status': status, 'expected_revision': revision}
@@ -196,32 +198,46 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(hashes[str(self.setting_path())],hashlib.sha256(self.setting_path().read_bytes()).hexdigest())
         self.assertTrue(all(r['tracking_connection_status']=='connection_pending' for r in rows))
 
-    def test_service_receipt_waits_for_publisher_and_prevents_parallel_jobs(self):
+    def test_service_receipt_waits_for_publisher_and_serializes_queued_jobs(self):
         entered=threading.Event(); release=threading.Event()
         def publish(_): entered.set(); release.wait(2); return {'status':'built'}
         service=self.service(publish); code,body=service.update_tracking(self.payload())
+        self.addCleanup(release.set)
         self.assertEqual(code,202); self.assertFalse(body['receipt']['dashboard_built']); self.assertTrue(entered.wait(1))
-        self.assertEqual(service.start({'name':'other'})[0],409)
-        self.assertEqual(service.update_tracking(self.payload('paused',1))[0],409)
+        code, registration = service.start({'name':'other'})
+        self.assertEqual(code,202); self.assertEqual(registration['status'],'queued')
+        code, paused = service.update_tracking(self.payload('paused',1))
+        self.assertEqual(code,202); self.assertEqual(paused['status'],'queued')
+        self.assertEqual(read_tracking(self.root,self.a['shop_id'])[0]['status'],'enabled')
         release.set(); final=self.finish(service,body['job_id'])
         self.assertEqual(final['status'],'succeeded'); self.assertTrue(final['receipt']['dashboard_built'])
         self.assertFalse(final['receipt']['website_collection_performed'])
+        self.assertEqual(self.finish(service,registration['job_id'])['status'],'succeeded')
+        self.assertEqual(self.finish(service,paused['job_id'])['status'],'succeeded')
+        self.assertEqual(read_tracking(self.root,self.a['shop_id'])[0]['status'],'paused')
 
     def test_service_build_failure_keeps_setting_and_honest_receipt(self):
         service=self.service(lambda _: {'status':'unexpected'})
         code,body=service.update_tracking(self.payload()); self.assertEqual(code,202)
         final=self.finish(service,body['job_id'])
-        self.assertEqual(final['status'],'failed'); self.assertEqual(final['error_code'],'dashboard_build_failed')
+        self.assertEqual(final['status'],'failed'); self.assertEqual(final['error_code'],'registration_finalize_failed')
         self.assertFalse(final['receipt']['dashboard_built']); self.assertEqual(read_tracking(self.root,self.a['shop_id'])[0]['status'],'enabled')
-        code,body=service.update_tracking(self.payload()); self.assertEqual(code,409); self.assertEqual(body['error_code'],'revision_conflict')
-        self.assertEqual(body['current_revision'],1)
+        code,body=service.update_tracking(self.payload()); self.assertEqual(code,202)
+        conflict=self.finish(service,body['job_id'])
+        self.assertEqual(conflict['status'],'failed'); self.assertEqual(conflict['error_code'],'revision_conflict')
+        self.assertEqual(conflict['current_revision'],1)
 
-    def test_service_thread_failure_does_not_leave_running_job(self):
+    def test_service_thread_failure_preserves_durable_queue_without_setting_write(self):
         service=self.service()
         with patch('pdd_monitor.competitor_service.threading.Thread.start', side_effect=RuntimeError('synthetic unavailable')):
             code,body=service.update_tracking(self.payload())
-        self.assertEqual(code,503); self.assertEqual(body['status'],'failed'); self.assertFalse(service.busy)
-        self.assertEqual(body['receipt']['tracking_revision'],1)
+        self.assertEqual(code,202); self.assertEqual(body['status'],'queued'); self.assertFalse(service.busy)
+        self.assertEqual(service.status(body['job_id'])[1]['stage'],'dispatcher_unavailable')
+        self.assertFalse(self.setting_path().exists())
+        service._kick()
+        final=self.finish(service,body['job_id'])
+        self.assertEqual(final['status'],'succeeded')
+        self.assertEqual(final['receipt']['tracking_revision'],1)
 
     def test_same_origin_json_guard_remains_strict(self):
         raw=json.dumps(self.payload()).encode(); headers={'Host':'127.0.0.1:8878','Origin':'http://127.0.0.1:8878',

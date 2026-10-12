@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from pdd_monitor import dashboard_runtime, capture_control
 from pdd_monitor.collection_service import CollectionService, confirmed_shop_release, public_shop_entry_url
+from pdd_monitor.competitor_registry import _target
 
 A = 'shop_' + 'a' * 24
 B = 'shop_' + 'b' * 24
@@ -78,6 +79,39 @@ class CollectionEntryTests(unittest.TestCase):
             self.assertEqual(public_shop_entry_url(url), url)
         self.assertEqual(self.update()[0], 200)
         self.assertEqual(self.service._shop(A)['source_url'], CANONICAL)
+
+    def test_public_decoration_boolean_keeps_typed_shop_identity_and_original_url(self):
+        for base in (CANONICAL,
+                     'https://mobile.yangkeduo.com/mall_page.html?mall_sn=SYNTHETIC%2Bopaque%3D&decrypt_mall_sn=1&force_use_web_bundle=1'):
+            before = _target('合成入口测试店', base)
+            identity = {key: before[key] for key in ('target_id', 'shop_id', 'identity_kind', 'stable_identifier')}
+            for flag in ('0', '1'):
+                with self.subTest(base=base, flag=flag):
+                    url = base + '&has_decoration=' + flag
+                    self.assertEqual(public_shop_entry_url(url), url)
+                    decorated = _target('合成入口测试店', url)
+                    self.assertEqual({key: decorated[key] for key in identity}, identity)
+                    self.assertEqual(decorated['source_url'], url)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.service.state['jobs'], [])
+        self.assertFalse((self.root / 'data').exists())
+
+    def test_public_decoration_rejects_nonboolean_duplicates_unknown_or_private_fields(self):
+        for base in (CANONICAL,
+                     'https://mobile.yangkeduo.com/mall_page.html?mall_sn=SYNTHETIC%2Bopaque%3D'):
+            bad = ('&has_decoration=2', '&has_decoration=', '&has_decoration=true',
+                   '&has_decoration=-1', '&has_decoration=01',
+                   '&has_decoration=0&has_decoration=0',
+                   '&has_decoration=1&has%5fdecoration=1',
+                   '&has_decoration=1&unknown_field=1',
+                   '&has_decoration=1&token=SECRET',
+                   '&has_decoration=1&access_token=SECRET')
+            for suffix in bad:
+                with self.subTest(base=base, suffix=suffix), self.assertRaises(ValueError):
+                    public_shop_entry_url(base + suffix)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.service.state['jobs'], [])
+        self.assertFalse((self.root / 'data').exists())
 
     def test_entry_rejects_nonshop_unsafe_or_ambiguous_parameters(self):
         bad = ('https://evil.example/mall_page.html?ps=test',

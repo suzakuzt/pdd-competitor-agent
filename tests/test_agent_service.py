@@ -4,6 +4,7 @@ from pathlib import Path
 import threading
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 from pdd_monitor.agent_service import AgentService, execute_plan, allowed_agent_request
 from pdd_monitor.agent_query import AgentQuery
 
@@ -97,5 +98,70 @@ class ServiceTests(unittest.TestCase):
             self.assertFalse(allowed_agent_request({**headers,**patch},8878,write=True))
         self.assertFalse(allowed_agent_request({'Host':'127.0.0.1:8878'},8878,write=True))
         self.assertTrue(allowed_agent_request({'Host':'127.0.0.1:8878'},8878))
+
+    def test_removed_shop_rejected_before_snapshot_or_planner(self):
+        adapter=FakePlanner(); factory=Mock(return_value=self.query)
+        service=AgentService(self.project,adapter,factory,local_planner=None)
+        with patch('pdd_monitor.agent_service.require_active_shop',side_effect=ValueError('店铺已删除，请先恢复。')):
+            with self.assertRaisesRegex(ValueError,'已删除'):
+                service.start(self.payload())
+        factory.assert_not_called();self.assertFalse(adapter.called.is_set())
+        self.assertEqual(service.jobs,{})
+
+    def test_corrupt_management_rejected_before_snapshot(self):
+        factory=Mock(return_value=self.query)
+        service=AgentService(self.project,FakePlanner(),factory,local_planner=None)
+        with patch('pdd_monitor.agent_service.require_active_shop',side_effect=ValueError('店铺管理状态无效')):
+            with self.assertRaisesRegex(ValueError,'管理状态'):
+                service.start(self.payload())
+        factory.assert_not_called()
+
+    def test_removed_during_planning_never_returns_cards(self):
+        removed={'value':False};adapter=FakePlanner();service=self.service(adapter)
+        def guard(project,shop_id):
+            if removed['value']:raise ValueError('店铺已删除，请先恢复。')
+        def planned(*args):
+            adapter.called.set();removed['value']=True;return plan()
+        adapter.plan=planned
+        with patch('pdd_monitor.agent_service.require_active_shop',side_effect=guard),patch('pdd_monitor.agent_service.execute_plan') as execute:
+            data=service._payload(self.payload())
+            service.jobs['test']={'status':'running','_created':0};service.busy=True
+            service._work('test',data)
+            execute.assert_not_called()
+        _,result=service.result('test')
+        self.assertEqual(result['status'],'failed');self.assertEqual(result['observation_ids'],[])
+        self.assertIn('已删除',result['message']);self.assertFalse(service.busy)
+
+    def test_removed_during_local_query_never_publishes_new_result(self):
+        removed={'value':False};service=self.service()
+        def guard(project,shop_id):
+            if removed['value']:raise ValueError('店铺已删除，请先恢复。')
+        def executed(*args):
+            result=execute_plan(*args);removed['value']=True;return result
+        with patch('pdd_monitor.agent_service.require_active_shop',side_effect=guard),patch('pdd_monitor.agent_service.execute_plan',side_effect=executed):
+            data=service._payload(self.payload())
+            service.jobs['test']={'status':'running','_created':0};service.busy=True
+            service._work('test',data,plan())
+        _,result=service.result('test')
+        self.assertEqual(result['status'],'failed');self.assertEqual(result['observation_ids'],[])
+        self.assertNotIn('references',result)
+
+    def test_management_gate_refreshes_but_saved_result_remains_readable(self):
+        removed={'value':False};factory=Mock(return_value=self.query)
+        service=AgentService(self.project,FakePlanner(),factory,local_planner=None)
+        def guard(project,shop_id):
+            if removed['value']:raise ValueError('店铺已删除，请先恢复。')
+        with patch('pdd_monitor.agent_service.require_active_shop',side_effect=guard):
+            data=service._payload(self.payload())
+            service.jobs['prior']={'status':'running','_created':0};service.busy=True
+            service._work('prior',data,plan())
+            saved=service.result('prior')
+            removed['value']=True
+            with self.assertRaisesRegex(ValueError,'已删除'):service.start(self.payload())
+            self.assertEqual(service.result('prior'),saved)
+            self.assertEqual(factory.call_count,1)
+            removed['value']=False
+            service._payload(self.payload())
+            self.assertEqual(factory.call_count,2)
 
 if __name__=='__main__':unittest.main(verbosity=2)

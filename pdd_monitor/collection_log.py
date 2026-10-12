@@ -8,7 +8,7 @@ abandonment; a matching owner token may still finish its current expired lease.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import json
@@ -279,6 +279,116 @@ def renew_attempt(state_dir, attempt_id, owner_token, lease_minutes=60):
     return _publish_attempt(state_dir, attempt_id)
 
 
+def _publication_binding(original_attempt_id, shop_id, snapshot_sha256, review_binding):
+    if (not isinstance(original_attempt_id, str) or not re.fullmatch(r'attempt_[0-9a-f]{32}', original_attempt_id)
+            or not isinstance(shop_id, str) or not SHOP_ID.fullmatch(shop_id)
+            or not isinstance(snapshot_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', snapshot_sha256)
+            or not isinstance(review_binding, dict)):
+        raise CollectionLogError('Invalid publication recovery scope')
+    binding = json.loads(_json(review_binding))
+    allowed = {'schema_version', 'kind', 'job_id', 'attempt_id', 'shop_id', 'snapshot_sha256',
+               'reference_run_id', 'reference_card_count', 'captured_card_count', 'review_note', 'reviewed_at'}
+    if (set(binding) - allowed or binding.get('kind') != 'coverage_count_review' or type(binding.get('schema_version')) is not int
+            or binding['schema_version'] != 1 or binding.get('attempt_id') != original_attempt_id
+            or binding.get('shop_id') != shop_id or binding.get('snapshot_sha256') != snapshot_sha256
+            or not isinstance(binding.get('job_id'), str) or not re.fullmatch(r'capture_[0-9a-f]{32}', binding['job_id'])
+            or not isinstance(binding.get('reference_run_id'), str) or not re.fullmatch(r'run_[0-9a-f]{24}', binding['reference_run_id'])
+            or type(binding.get('captured_card_count')) is not int or type(binding.get('reference_card_count')) is not int
+            or not 0 < binding['captured_card_count'] < binding['reference_card_count']
+            or len(_json(binding)) > 16384):
+        raise CollectionLogError('Publication recovery requires exact count review binding')
+    return {'shop_id': shop_id, 'original_attempt_id': original_attempt_id,
+            'snapshot_sha256': snapshot_sha256, 'review_binding': binding,
+            'publication_only': True, 'website_collection_performed': False}
+
+
+def _deferred_original(connection, original_attempt_id, shop_id):
+    original = connection.execute('SELECT * FROM attempts WHERE attempt_id=?', (original_attempt_id,)).fetchone()
+    if (not original or original['status'] != 'failed' or original['reason'] != 'review_deferred'
+            or original['run_id'] is not None or not original['started_at'] or not original['finished_at']
+            or json.loads(original['evidence_json']).get('shop_id') != shop_id):
+        raise CollectionLogError('Only an unchanged deferred original attempt may recover publication')
+    return original
+
+
+def begin_publication_recovery(state_dir, original_attempt_id, *, shop_id,
+                               snapshot_sha256, review_binding, lease_minutes=120):
+    """Acquire a new publication-only lease; never revive the failed capture."""
+    evidence = _publication_binding(original_attempt_id, shop_id, snapshot_sha256, review_binding)
+    moment = _now()
+    minutes = _lease_minutes(lease_minutes)
+    key = 'publication/' + original_attempt_id
+    token = secrets.token_urlsafe(32)
+    attempt_id = 'attempt_' + uuid.uuid4().hex
+    with _transaction(state_dir) as connection:
+        _deferred_original(connection, original_attempt_id, shop_id)
+        previous = connection.execute('SELECT * FROM attempts WHERE slot_key=?', (key,)).fetchone()
+        if previous:
+            prior = json.loads(previous['evidence_json'])
+            if (previous['trigger_kind'] != 'manual_publication_recovery'
+                    or any(prior.get(k) != v for k, v in evidence.items())):
+                raise CollectionLogError('Existing publication recovery conflicts with this review')
+            # Never issue another token or steal an existing/expired lease.
+            return {'acquired': False, 'outcome': 'duplicate_publication_recovery', 'attempt': _public(previous)}
+        lock = connection.execute('SELECT * FROM active_lock WHERE lock_id=1').fetchone()
+        if lock:
+            return {'acquired': False, 'outcome': 'collection_locked', 'active_attempt_id': lock['attempt_id'],
+                    'lease_expires_at': lock['lease_expires_at'], 'recovery_required': _parse(lock['lease_expires_at']) < moment}
+        connection.execute('INSERT INTO attempts(attempt_id,trigger_kind,slot_key,status,owner_label,started_at,recorded_at,evidence_json) VALUES (?,?,?,?,?,?,?,?)',
+                           (attempt_id, 'manual_publication_recovery', key, 'running', 'reviewed-publication-only',
+                            _iso(moment), _iso(moment), _json(evidence)))
+        connection.execute('INSERT INTO active_lock(lock_id,attempt_id,owner_token,lease_expires_at) VALUES (1,?,?,?)',
+                           (attempt_id, token, _iso(moment + timedelta(minutes=minutes))))
+        _event(connection, attempt_id, 'begin_publication_recovery', evidence, moment)
+    return {'acquired': True, 'outcome': 'running', 'owner_token': token,
+            'attempt': _publish_attempt(state_dir, attempt_id)}
+
+
+def finish_publication_recovery(state_dir, recovery_attempt_id, owner_token, *,
+                                original_attempt_id, run_id, snapshot_path, data_dir):
+    """Validate the old sealed observation window and finish only its new lease."""
+    if not isinstance(owner_token, str) or not owner_token:
+        raise CollectionLogError('Publication recovery requires its current owner')
+    evidence = _run_evidence(data_dir, run_id, snapshot_path)
+    if evidence['status'] != 'complete' or not evidence['end_boundary_observed']:
+        raise CollectionLogError('Publication recovery requires a validated complete run')
+    moment = _now()
+    duplicate = False
+    with _transaction(state_dir) as connection:
+        recovery = connection.execute('SELECT * FROM attempts WHERE attempt_id=?', (recovery_attempt_id,)).fetchone()
+        if not recovery or recovery['trigger_kind'] != 'manual_publication_recovery':
+            raise CollectionLogError('Unknown publication-only recovery attempt')
+        authority = json.loads(recovery['evidence_json'])
+        checked = _publication_binding(original_attempt_id, authority.get('shop_id'),
+                                       authority.get('snapshot_sha256'), authority.get('review_binding'))
+        if (any(authority.get(k) != v for k, v in checked.items())
+                or recovery['slot_key'] != 'publication/' + original_attempt_id
+                or evidence['shop_id'] != checked['shop_id'] or evidence['snapshot_sha256'] != checked['snapshot_sha256']):
+            raise CollectionLogError('Stored run conflicts with publication recovery authority')
+        original = _deferred_original(connection, original_attempt_id, checked['shop_id'])
+        if not (_parse(original['started_at']) <= _parse(evidence['observed_from'])
+                <= _parse(evidence['observed_to']) <= _parse(original['finished_at']) <= moment):
+            raise CollectionLogError('Recovered observations must belong to the immutable original attempt window')
+        if hashlib.sha256(Path(snapshot_path).read_bytes()).hexdigest() != checked['snapshot_sha256']:
+            raise CollectionLogError('Sealed source changed during publication completion')
+        if recovery['status'] != 'running':
+            if (recovery['status'] != 'complete' or recovery['run_id'] != run_id
+                    or recovery['snapshot_sha256'] != evidence['snapshot_sha256']):
+                raise CollectionLogError('Terminal publication recovery is immutable')
+            duplicate = True
+        else:
+            lock = connection.execute('SELECT * FROM active_lock WHERE attempt_id=?', (recovery_attempt_id,)).fetchone()
+            if not lock or not secrets.compare_digest(lock['owner_token'], owner_token):
+                raise CollectionLogError('Owner token does not match the publication recovery lock')
+            connection.execute('UPDATE attempts SET status=?,finished_at=?,run_id=?,snapshot_path=?,snapshot_sha256=?,evidence_json=? WHERE attempt_id=?',
+                               ('complete', _iso(moment), run_id, evidence['snapshot_path'], evidence['snapshot_sha256'],
+                                _json({**authority, **evidence}), recovery_attempt_id))
+            connection.execute('DELETE FROM active_lock WHERE attempt_id=? AND owner_token=?', (recovery_attempt_id, owner_token))
+            _event(connection, recovery_attempt_id, 'finish_publication_recovery',
+                   {'original_attempt_id': original_attempt_id, 'run_id': run_id, 'owner_token_verified': True}, moment)
+    return {'duplicate': duplicate, 'attempt': _publish_attempt(state_dir, recovery_attempt_id)}
+
+
 def _run_evidence(data_dir, run_id, snapshot_path):
     from .store import _connect_readonly
     from .validation import validate_store
@@ -298,6 +408,124 @@ def _run_evidence(data_dir, run_id, snapshot_path):
         raise CollectionLogError("Stored evidence failed validation; do not record a successful collection")
     result.update(snapshot_path=str(path), snapshot_sha256=digest, validation=validation)
     return result
+
+
+def _partial_publication_binding(original_attempt_id, shop_id, snapshot_sha256, authorization):
+    """A separate user-authorized partial publication, never complete recovery."""
+    expected = {'schema_version', 'kind', 'job_id', 'attempt_id', 'shop_id', 'snapshot_sha256',
+                'local_collection_job_id', 'captured_card_count', 'stop_reason', 'review_note',
+                'reviewed_at', 'session_sha256', 'request_sha256', 'confirmed_by_user'}
+    if (not isinstance(authorization, dict) or set(authorization) != expected
+            or authorization.get('schema_version') != 1 or type(authorization['schema_version']) is not int
+            or authorization.get('kind') != 'explicit_partial_publication_confirmation'
+            or authorization.get('confirmed_by_user') is not True
+            or not isinstance(original_attempt_id, str) or not re.fullmatch(r'attempt_[0-9a-f]{32}', original_attempt_id)
+            or authorization.get('attempt_id') != original_attempt_id
+            or not isinstance(shop_id, str) or not SHOP_ID.fullmatch(shop_id)
+            or authorization.get('shop_id') != shop_id
+            or authorization.get('snapshot_sha256') != snapshot_sha256
+            or not isinstance(authorization.get('job_id'), str) or not re.fullmatch(r'capture_[0-9a-f]{32}', authorization['job_id'])
+            or not isinstance(authorization.get('local_collection_job_id'), str)
+            or not re.fullmatch(r'collect_[0-9a-f]{32}', authorization['local_collection_job_id'])
+            or type(authorization.get('captured_card_count')) is not int or not 0 < authorization['captured_card_count'] <= 10000
+            or not isinstance(authorization.get('stop_reason'), str)
+            or not re.fullmatch(r'[a-z][a-z0-9_]{0,127}', authorization['stop_reason'])
+            or not isinstance(authorization.get('review_note'), str) or not authorization['review_note'].strip()
+            or not 1 <= len(authorization['review_note']) <= 512
+            or any(ord(character) < 32 or 127 <= ord(character) <= 159 for character in authorization['review_note'])):
+        raise CollectionLogError('Invalid explicit partial publication authorization')
+    for key in ('snapshot_sha256', 'session_sha256', 'request_sha256'):
+        if not isinstance(authorization[key], str) or not re.fullmatch(r'[0-9a-f]{64}', authorization[key]):
+            raise CollectionLogError('Partial publication requires exact source receipt SHA256')
+    if (not isinstance(authorization['reviewed_at'], str)
+            or _parse(authorization['reviewed_at']) > _now() or len(_json(authorization)) > 16384):
+        raise CollectionLogError('Invalid partial publication confirmation time/size')
+    return {'shop_id': shop_id, 'original_attempt_id': original_attempt_id,
+            'snapshot_sha256': snapshot_sha256, 'authorization': json.loads(_json(authorization)),
+            'publication_only': True, 'website_collection_performed': False}
+
+
+def _partial_original(connection, original_attempt_id, shop_id):
+    original = connection.execute('SELECT * FROM attempts WHERE attempt_id=?', (original_attempt_id,)).fetchone()
+    if (not original or original['status'] != 'failed' or original['run_id'] is not None
+            or not original['started_at'] or not original['finished_at']
+            or json.loads(original['evidence_json']).get('shop_id') != shop_id):
+        raise CollectionLogError('Partial publication requires an unchanged stopped failed capture')
+    digest = hashlib.sha256(_json(dict(original)).encode('utf-8')).hexdigest()
+    return original, digest
+
+
+def begin_partial_publication(state_dir, original_attempt_id, *, shop_id, snapshot_sha256,
+                              authorization, lease_minutes=120):
+    evidence = _partial_publication_binding(original_attempt_id, shop_id, snapshot_sha256, authorization)
+    moment, minutes = _now(), _lease_minutes(lease_minutes)
+    key, token, attempt_id = 'partial-publication/' + original_attempt_id, secrets.token_urlsafe(32), 'attempt_' + uuid.uuid4().hex
+    with _transaction(state_dir) as connection:
+        _, original_digest = _partial_original(connection, original_attempt_id, shop_id)
+        evidence['original_attempt_sha256'] = original_digest
+        previous = connection.execute('SELECT * FROM attempts WHERE slot_key=?', (key,)).fetchone()
+        if previous:
+            prior = json.loads(previous['evidence_json'])
+            if (previous['trigger_kind'] != 'manual_partial_publication'
+                    or any(prior.get(k) != v for k, v in evidence.items())):
+                raise CollectionLogError('Existing partial publication authority conflicts')
+            return {'acquired': False, 'outcome': 'duplicate_partial_publication', 'attempt': _public(previous)}
+        lock = connection.execute('SELECT * FROM active_lock WHERE lock_id=1').fetchone()
+        if lock:
+            return {'acquired': False, 'outcome': 'collection_locked', 'active_attempt_id': lock['attempt_id']}
+        connection.execute('INSERT INTO attempts(attempt_id,trigger_kind,slot_key,status,owner_label,started_at,recorded_at,evidence_json) VALUES (?,?,?,?,?,?,?,?)',
+            (attempt_id, 'manual_partial_publication', key, 'running', 'user-authorized-partial-publication-only',
+             _iso(moment), _iso(moment), _json(evidence)))
+        connection.execute('INSERT INTO active_lock(lock_id,attempt_id,owner_token,lease_expires_at) VALUES (1,?,?,?)',
+                           (attempt_id, token, _iso(moment + timedelta(minutes=minutes))))
+        _event(connection, attempt_id, 'begin_partial_publication', evidence, moment)
+    return {'acquired': True, 'outcome': 'running', 'owner_token': token,
+            'attempt': _publish_attempt(state_dir, attempt_id)}
+
+
+def finish_partial_publication(state_dir, publication_attempt_id, owner_token, *,
+                               original_attempt_id, run_id, snapshot_path, data_dir):
+    if not isinstance(owner_token, str) or not owner_token:
+        raise CollectionLogError('Partial publication requires its exclusive owner')
+    evidence, moment, duplicate = _run_evidence(data_dir, run_id, snapshot_path), _now(), False
+    if evidence['status'] != 'partial' or evidence['end_boundary_observed']:
+        raise CollectionLogError('Partial publication cannot accept or claim a complete run')
+    from .store import _connect_readonly
+    with closing(_connect_readonly(data_dir)) as db:
+        cards = db.execute('SELECT COUNT(*) FROM observations WHERE run_id=?', (run_id,)).fetchone()[0]
+    with _transaction(state_dir) as connection:
+        attempt = connection.execute('SELECT * FROM attempts WHERE attempt_id=?', (publication_attempt_id,)).fetchone()
+        if not attempt or attempt['trigger_kind'] != 'manual_partial_publication':
+            raise CollectionLogError('Unknown partial publication attempt')
+        authority = json.loads(attempt['evidence_json'])
+        checked = _partial_publication_binding(original_attempt_id, authority.get('shop_id'),
+                                               authority.get('snapshot_sha256'), authority.get('authorization'))
+        if (any(authority.get(k) != v for k, v in checked.items())
+                or attempt['slot_key'] != 'partial-publication/' + original_attempt_id
+                or evidence['shop_id'] != checked['shop_id'] or evidence['snapshot_sha256'] != checked['snapshot_sha256']
+                or cards != checked['authorization']['captured_card_count']):
+            raise CollectionLogError('Imported partial run differs from its exact authorization')
+        original, digest = _partial_original(connection, original_attempt_id, checked['shop_id'])
+        if (authority.get('original_attempt_sha256') != digest
+                or not _parse(original['started_at']) <= _parse(evidence['observed_from'])
+                <= _parse(evidence['observed_to']) <= _parse(original['finished_at']) <= moment):
+            raise CollectionLogError('Partial run is outside its immutable original capture window')
+        if attempt['status'] != 'running':
+            if (attempt['status'] != 'partial' or attempt['run_id'] != run_id
+                    or attempt['snapshot_sha256'] != evidence['snapshot_sha256']):
+                raise CollectionLogError('Terminal partial publication is immutable')
+            duplicate = True
+        else:
+            lock = connection.execute('SELECT * FROM active_lock WHERE attempt_id=?', (publication_attempt_id,)).fetchone()
+            if not lock or not secrets.compare_digest(lock['owner_token'], owner_token):
+                raise CollectionLogError('Partial publication owner token differs')
+            connection.execute('UPDATE attempts SET status=?,finished_at=?,run_id=?,snapshot_path=?,snapshot_sha256=?,reason=?,evidence_json=? WHERE attempt_id=?',
+                ('partial', _iso(moment), run_id, evidence['snapshot_path'], evidence['snapshot_sha256'],
+                 checked['authorization']['stop_reason'], _json({**authority, **evidence}), publication_attempt_id))
+            connection.execute('DELETE FROM active_lock WHERE attempt_id=? AND owner_token=?', (publication_attempt_id, owner_token))
+            _event(connection, publication_attempt_id, 'finish_partial_publication',
+                   {'run_id': run_id, 'original_attempt_id': original_attempt_id, 'status': 'partial'}, moment)
+    return {'duplicate': duplicate, 'attempt': _publish_attempt(state_dir, publication_attempt_id)}
 
 
 def finish_attempt(state_dir, attempt_id, owner_token, *, status, run_id=None, snapshot_path=None, data_dir=None, reason=None, checkpoint_path=None):
@@ -325,6 +553,10 @@ def finish_attempt(state_dir, attempt_id, owner_token, *, status, run_id=None, s
         if not attempt:
             raise CollectionLogError("Unknown attempt")
         prior_evidence = json.loads(attempt["evidence_json"])
+        if attempt['trigger_kind'] in ('manual_publication_recovery', 'manual_partial_publication'):
+            if status != 'failed':
+                raise CollectionLogError('Use dedicated publication recovery completion; ordinary finish cannot accept old captures')
+            evidence = {**prior_evidence, **evidence}
         declared_shop = prior_evidence.get("shop_id") if isinstance(prior_evidence, dict) else None
         if declared_shop is not None and (not isinstance(declared_shop, str) or not SHOP_ID.fullmatch(declared_shop)):
             raise CollectionLogError("Stored declared shop identity is invalid; no finish was recorded")

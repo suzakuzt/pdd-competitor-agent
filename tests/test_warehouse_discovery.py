@@ -176,7 +176,8 @@ class WarehouseDiscoveryTests(unittest.TestCase):
                    'observations': {'rows': [row(1, a, 'one')], 'source': {'sql': 'SYNTHETIC OBSERVATIONS', 'files': []}}}
         result = build_warehouse_queries(queries)
         self.assertEqual(set(result), {'warehouse_days', 'warehouse_records', 'warehouse_watch_records',
-            'warehouse_tracks', 'warehouse_points', 'warehouse_focus_summary', 'warehouse_focus_items', 'warehouse_display_history'})
+            'warehouse_tracks', 'warehouse_points', 'warehouse_focus_summary', 'warehouse_focus_items', 'warehouse_display_history',
+            'warehouse_new_product_clues', 'warehouse_new_product_summary'})
         for name in ('warehouse_days', 'warehouse_records', 'warehouse_focus_summary', 'warehouse_focus_items'):
             self.assertTrue(any(p.endswith('warehouse_discovery.py') for p in result[name]['source']['files']))
             self.assertTrue(any('不是实际上架' in note for note in result[name]['source']['caveats']))

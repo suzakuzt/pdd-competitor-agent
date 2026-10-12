@@ -246,7 +246,6 @@ await test('actual_DOM_location_not_caller_label_is_checked',async()=>{
  await assert.rejects(capture.snapshot(),/No observed cards/);
 });
 
-// Private historical-store replay is omitted from the public source distribution.
 
 await test('end_boundary_with_unobserved_column_slot_stays_partial_and_records_gap',async()=>{
  const left=row(0),right=row(2,{domColumn:1,domRow:0,position:{top:0,left:250}});

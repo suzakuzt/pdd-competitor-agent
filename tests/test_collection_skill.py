@@ -13,6 +13,21 @@ from scripts.collection_skill import Client, CollectionError, parser, resolve_sh
 
 
 class CollectionSkillTests(unittest.TestCase):
+    def test_saved_run_reference_requires_finished_same_shop_receipt(self):
+        job={'shop_id':'shop_a','kind':'shop','status':'complete','receipt':{'ok':True,'status':'finished','new_run':{'run_id':'run_'+'a'*24,'shop_id':'shop_a'}}}
+        shop={'shop_id':'shop_a','shop_name':'甲店'}
+        self.assertEqual(summary(shop,{},job)['job']['saved_run_id'],'run_'+'a'*24)
+        daily=dict(job,receipt={'ok':True,'status':'finished','protocol':'daily-release-v1','shop_id':'shop_a','run_id':'run_'+'a'*24,'new_run':{'status':'complete','cards':570}})
+        self.assertEqual(summary(shop,{},daily)['job']['saved_run_id'],'run_'+'a'*24)
+        conflicting=dict(daily,receipt=dict(daily['receipt'],new_run={'shop_id':'shop_a','run_id':'run_'+'b'*24}))
+        self.assertNotIn('saved_run_id',summary(shop,{},conflicting)['job'])
+        self.assertNotIn('saved_run_id',summary(shop,{},dict(job,receipt=['malformed']))['job'])
+        for field,value in [('shop_id','shop_b'),('run_id','untrusted')]:
+            changed=json.loads(json.dumps(job));changed['receipt']['new_run'][field]=value
+            self.assertNotIn('saved_run_id',summary(shop,{},changed)['job'])
+        for change in [{'status':'partial'},{'kind':'sku_batch'},{'receipt':{'ok':False,'status':'finished','new_run':job['receipt']['new_run']}}]:
+            self.assertNotIn('saved_run_id',summary(shop,{},dict(job,**change))['job'])
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -190,6 +205,17 @@ class CollectionSkillTests(unittest.TestCase):
         self.job['shop_id'] = 'shop_b'
         with self.assertRaises(CollectionError):
             run(self.args('status', '--shop', '甲店'), self.client)
+
+    def test_waiting_login_is_active_and_exposes_only_safe_progress(self):
+        self.job.update(status='running', progress={'stage': 'waiting_login',
+            'phase': '等待扫码登录', 'login_wait_seconds': 12, 'login_timeout_seconds': 600,
+            'cookie': 'fixture_secret'})
+        value = run(self.args('start', '--shop', '甲店'), self.client)
+        self.assertEqual(value['job']['id'], self.job['id'])
+        self.assertEqual(value['job']['progress']['login_wait_seconds'], 12)
+        self.assertEqual(value['job']['progress']['login_timeout_seconds'], 600)
+        self.assertNotIn('fixture_secret', json.dumps(value))
+        self.assertTrue(all(request[0] == 'GET' for request in self.requests))
 
     def test_terminal_summary_uses_verified_coverage_instead_of_stale_counter(self):
         self.job.update(status='complete', progress={'image_total': 10, 'image_saved': 9},

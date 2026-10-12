@@ -22,6 +22,7 @@ class ArtistHeatService:
         self.publisher = publisher
         self.lock = threading.Lock()
         self.last_started = None
+        self._stop = threading.Event()
         self.job = {'status': 'idle', 'message': '可手动更新爱奇艺公开作品榜；不会更新拼多多商品。'}
 
     def status(self):
@@ -45,7 +46,29 @@ class ArtistHeatService:
                 return 503, dict(self.job)
             return 202, result
 
+    def close(self):
+        self._stop.set()
+
     def _collect(self):
+        from .project_maintenance import MaintenanceBusy
+        from .protected_state_lock import protected_state_lock
+        while not self._stop.is_set():
+            try:
+                with protected_state_lock(self.project):
+                    self._collect_locked()
+                return
+            except MaintenanceBusy as error:
+                with self.lock:
+                    self.job = {**self.job, 'stage': 'waiting_maintenance',
+                                'message': str(error) if hasattr(error, 'reason') else '前店正在保存与验收，原榜单更新请求已排队。'}
+                self._stop.wait(.5)
+            except Exception:
+                with self.lock:
+                    self.job = {**self.job, 'status': 'failed', 'finished_at': _now(),
+                                'message': '本机保存门禁不可用，原观察与请求保留；请检查本次任务。'}
+                return
+
+    def _collect_locked(self):
         try:
             receipt = self.collector(self.project)
             if not isinstance(receipt, dict) or receipt.get('status') not in ('saved', 'duplicate'):

@@ -36,7 +36,7 @@ test('occasion local thumbnails require complete verified asset rows and matchin
 function harness(overrides={}){
  let cursor=0;const states=[],opened=[],sourceCalls=[];
  const props={module:'birthday',rows:records,sourceRows:records,queryId:'warehouse_focus_items',observations,assets:new Map([['a'.repeat(64),{sha256:'a'.repeat(64),data_url:'data:image/png;base64,c3ludGhldGlj',integrity_status:'verified_local'}]]),shopId:'A',date:'2026-10-06',onOpenProduct:row=>opened.push(row),onOpenSource:(...args)=>sourceCalls.push(args),...overrides};
- const react={useMemo:fn=>fn(),useState(initial){const index=cursor++;if(!(index in states))states[index]=typeof initial==='function'?initial():initial;return [states[index],value=>states[index]=typeof value==='function'?value(states[index]):value];}};
+ props.rows=props.rows.map(row=>Object.hasOwn(row,'previous_status')?row:{...row,...Object.fromEntries(Object.entries(row).filter(([key])=>key.startsWith('yesterday_')).map(([key,value])=>[key.replace('yesterday_','previous_'),value])),previous_baseline_date:row.yesterday_baseline_date||'2026-10-05'});const react={useMemo:fn=>fn(),useState(initial){const index=cursor++;if(!(index in states))states[index]=typeof initial==='function'?initial():initial;return [states[index],value=>states[index]=typeof value==='function'?value(states[index]):value];}};
  const jsx=(type,props)=>({type,props}),shared=new Proxy({},{get:(_,key)=>key});
  const context={exports:{},module:{exports:{}},require:id=>id.endsWith('verified-image.js')?verifiedImages:id.endsWith('sku-model.js')?skuModel:id.endsWith('CollectionControls.jsx')?{SkuDialog:'SkuDialog'}:id.endsWith('ZoomableImage.jsx')?{ZoomableImage:'ZoomableImage'}:id==='react'?{__esModule:true,default:react,...react}:id==='react/jsx-runtime'?{jsx,jsxs:jsx}:id==='../../data-app-public.jsx'?shared:id.endsWith('occasion-model.js')?occasion:id.endsWith('product-display-name.js')?names:id.endsWith('data-time.js')?times:id.endsWith('warehouse-focus-model.js')?comparison:{},Map,Set,Number,Math,Object,Array};
  context.module.exports=context.exports;vm.runInNewContext(compiler.transform(source,{commonjs:true}),context);
@@ -45,7 +45,7 @@ function harness(overrides={}){
 }
 const cards=nodes=>nodes.find(node=>node.props?.id?.endsWith('-cards'));
 const button=(nodes,label)=>nodes.find(node=>node.type==='button'&&text(node)===label);
-const sortButton=(nodes,label)=>nodes.find(node=>node.type==='button'&&node.props.className==='warehouse-sort-button'&&text(node).startsWith(label));
+const sortButton=(nodes,label)=>nodes.find(node=>node.type==='button'&&node.props.className==='warehouse-sort-button'&&text(node).startsWith(label==='增加'?'区间增加':label==='涨幅'?'区间涨幅':label));
 const ids=nodes=>Array.from(cards(nodes).props.displayRows,item=>item.observation_id);
 const cells=nodes=>nodes.filter(node=>node.type==='td');
 
@@ -172,8 +172,8 @@ test('both occasion tables expose the same seven product fields with original cl
   const opened=[],h=harness({module,rows:[one],sourceRows:[one],observations:[one],onOpenSku:item=>opened.push(item)}),nodes=h.render();
   const headers=nodes.filter(node=>node.type==='th').map(text),values=cells(nodes);
   assert.equal(headers.length,7);assert.deepEqual(headers.slice(0,2),['图片 / 商品','展示价']);
-  assert.match(headers[2],/^当前销量.*2026-10-06/);assert.match(headers[3],/^昨日销量.*2026-10-05/);
-  assert.match(headers[4],/^增加/);assert.match(headers[5],/^涨幅/);assert.equal(headers[6],'数据');
+  assert.match(headers[2],/^当前销量.*2026-10-06/);assert.match(headers[3],/^前次销量.*2026-10-05/);
+  assert.match(headers[4],/^区间增加/);assert.match(headers[5],/^区间涨幅/);assert.equal(headers[6],'数据');
   assert.equal(values.length,7);assert.equal(text(values[1]),one.price_raw);assert.equal(text(values[2]),'30');
   assert.equal(text(values[3]),'20');assert.equal(text(values[4]),'+10');assert.equal(text(values[5]),'+50.0%');
   assert.match(text(values[0]),/原卡 #301/);assert.match(text(values[0]),/甲10月20日生日演唱会/);
@@ -192,17 +192,17 @@ test('comparison headers sort all filtered cards before pagination and keep unav
   yesterday_growth_rate:index===40?null:index===41?9:index===42?-.9:index/100}));
  const original=JSON.stringify(many),h=harness({rows:many,sourceRows:many,observations:many});let nodes=h.render();
  button(nodes,'下一页').props.onClick();nodes=h.render();assert.match(text(nodes.find(node=>node.props.className==='occasion-pagination')),/2 \/ 3/);
- sortButton(nodes,'增加').props.onClick();nodes=h.render();
+ sortButton(nodes,'区间增加').props.onClick();nodes=h.render();
  assert.deepEqual(ids(nodes).slice(0,3),[439,438,437]);assert.deepEqual(ids(nodes).slice(-2),[441,442]);
  assert.ok(ids(nodes).indexOf(412)<ids(nodes).indexOf(440),'Equal increases retain existing date/clue order');
  assert.match(text(nodes.find(node=>node.props.className==='occasion-pagination')),/1 \/ 3/);
  assert.match(text(nodes.find(node=>node.props.className==='occasion-product')),/原卡 #439/);
- assert.equal(nodes.find(node=>node.type==='th'&&text(node).startsWith('增加')).props['aria-sort'],'descending');
- sortButton(nodes,'增加').props.onClick();nodes=h.render();assert.deepEqual(ids(nodes).slice(0,3),[400,401,402]);
- assert.deepEqual(ids(nodes).slice(-2),[441,442]);assert.equal(nodes.find(node=>node.type==='th'&&text(node).startsWith('增加')).props['aria-sort'],'ascending');
- sortButton(nodes,'涨幅').props.onClick();nodes=h.render();assert.deepEqual(ids(nodes).slice(0,3),[439,438,437]);
+ assert.equal(nodes.find(node=>node.type==='th'&&text(node).startsWith('区间增加')).props['aria-sort'],'descending');
+ sortButton(nodes,'区间增加').props.onClick();nodes=h.render();assert.deepEqual(ids(nodes).slice(0,3),[400,401,402]);
+ assert.deepEqual(ids(nodes).slice(-2),[441,442]);assert.equal(nodes.find(node=>node.type==='th'&&text(node).startsWith('区间增加')).props['aria-sort'],'ascending');
+ sortButton(nodes,'区间涨幅').props.onClick();nodes=h.render();assert.deepEqual(ids(nodes).slice(0,3),[439,438,437]);
  assert.deepEqual(ids(nodes).slice(-3),[440,441,442]);
- sortButton(nodes,'涨幅').props.onClick();nodes=h.render();assert.deepEqual(ids(nodes).slice(0,3),[400,401,402]);
+ sortButton(nodes,'区间涨幅').props.onClick();nodes=h.render();assert.deepEqual(ids(nodes).slice(0,3),[400,401,402]);
  assert.deepEqual(ids(nodes).slice(-3),[440,441,442]);assert.equal(JSON.stringify(many),original);
  assert.equal(cards(nodes).props.sourceRows.length,43);assert.equal(nodes.filter(node=>node.props.className==='occasion-product').length,20);
 });
@@ -215,11 +215,11 @@ test('date sorting restores the original calendar groups after a metric sort and
  let saved={sort:'date_desc',metricSort:null,page:1,dateScope:'all',dateSearch:'',search:'甲'};
  const h=harness({rows:dated,sourceRows:dated,observations:dated,viewState:saved,
   onViewStateChange:next=>{saved=next;h.props.viewState=next;}});let nodes=h.render();
- assert.deepEqual(ids(nodes),[503,502,501,504]);sortButton(nodes,'增加').props.onClick();nodes=h.render();
+ assert.deepEqual(ids(nodes),[503,502,501,504]);sortButton(nodes,'区间增加').props.onClick();nodes=h.render();
  assert.deepEqual(ids(nodes),[504,501,503,502]);assert.equal(saved.page,0);assert.equal(saved.metricSort.field,'delta');
  nodes.find(node=>node.type==='Dropdown'&&node.props.label==='排序').props.onChange('date_asc');nodes=h.render();
  assert.equal(saved.metricSort,null);assert.equal(saved.page,0);assert.equal(saved.search,'甲');assert.deepEqual(ids(nodes),[503,501,502,504]);
- assert.ok(nodes.filter(node=>node.type==='th'&&['增加','涨幅'].some(label=>text(node).startsWith(label))).every(node=>node.props['aria-sort']==='none'));
+ assert.ok(nodes.filter(node=>node.type==='th'&&['增加','涨幅'].some(label=>text(node).startsWith(label==='增加'?'区间增加':label==='涨幅'?'区间涨幅':label))).every(node=>node.props['aria-sort']==='none'));
  guard.reviewedNarrativeQueries(cards(nodes).props,{warehouse_focus_items:query(dated),observations:query(dated)});
 });
 
@@ -240,7 +240,7 @@ test('changing to the day before yesterday updates headers values sorting and ba
  let nodes=h.render();assert.deepEqual(ids(nodes),[602,601]);
  assert.deepEqual(Array.from(cards(nodes).props.sourceRowsByQuery.observations,item=>item.observation_id),[601,602,701,702]);
  const dropdown=nodes.find(node=>node.type==='Dropdown'&&node.props.label==='对比');assert.ok(dropdown);
- assert.deepEqual(Array.from(dropdown.props.choices),['yesterday','day_before_yesterday']);dropdown.props.onChange('day_before_yesterday');nodes=h.render();
+ assert.deepEqual(Array.from(dropdown.props.choices),['previous','yesterday','day_before_yesterday']);dropdown.props.onChange('day_before_yesterday');nodes=h.render();
  assert.deepEqual(changes,['day_before_yesterday']);assert.equal(saved.page,0);assert.equal(saved.dateSearch,'09-29');
  assert.deepEqual({...saved.metricSort},{field:'growth_rate',direction:'desc'});assert.deepEqual(ids(nodes),[601,602]);
  assert.match(text(nodes.find(node=>node.type==='th'&&text(node).startsWith('前天销量'))),/2026-10-04/);
@@ -262,5 +262,12 @@ test('metric ordering and calendar filters survive returning from an exact produ
  h=harness({rows:many,sourceRows:many,observations:many,viewState:saved,comparison:'day_before_yesterday',onViewStateChange:next=>saved=next});nodes=h.render();
  assert.deepEqual(ids(nodes),before);assert.match(text(nodes.find(node=>node.props.className==='occasion-pagination')),/2 \/ 3/);
  assert.equal(nodes.find(node=>node.type==='input'&&node.props['aria-label']==='搜索生日日期').props.value,'0929');
- assert.equal(nodes.find(node=>node.type==='th'&&text(node).startsWith('增加')).props['aria-sort'],'ascending');
+ assert.equal(nodes.find(node=>node.type==='th'&&text(node).startsWith('区间增加')).props['aria-sort'],'ascending');
+});
+
+test('birthday and activity tables use declared previous dates without replacing the gap by yesterday',()=>{
+ const item=row(1200,'角色生日周年演唱会',40,{previous_status:'comparable',previous_baseline_date:'2026-10-04',previous_baseline_value:20,previous_delta:20,previous_growth_rate:1,previous_comparison_days:2,previous_match_basis:'provisional_title_image'});
+ for(const module of ['birthday','activity']){
+  const nodes=harness({module,rows:[item],sourceRows:[item]}).render(),table=cards(nodes);assert.match(text(table),/前次销量2026-10-04/);assert.match(text(nodes),/2026-10-04 → 2026-10-06 · 间隔 2 天/);assert.match(text(table),/区间增加/);assert.equal(text(cells(nodes)[4]),'+20');assert.doesNotMatch(text(table),/昨日销量|单日增量/);
+ }
 });

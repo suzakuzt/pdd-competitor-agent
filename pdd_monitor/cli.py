@@ -117,6 +117,10 @@ def parser():
     dashboard_data.add_argument('--output', type=Path, default=PROJECT / 'dashboard/src/data.json')
     sub.add_parser('dashboard-build', help='从现有数据库更新并离线构建数据面板')
     sub.add_parser('artist-heat-refresh', help='读取爱奇艺公开作品榜并保存一次独立观察；不采集拼多多')
+    sub.add_parser('market-research-list', help='只读查询市场活动、联名与角色生日，不采集店铺')
+    research_import = sub.add_parser('market-research-import', help='将已调研且带来源的JSON记录导入独立研究库')
+    research_import.add_argument('input', type=Path)
+    research_import.add_argument('--expected-revision', required=True, type=int)
     profit_preview = sub.add_parser('profit-preview', help='只预览用户试品计划与累计结果，不保存也不采集')
     profit_preview.add_argument('input', type=Path)
     profit_save = sub.add_parser('profit-save', help='保存独立试品版本并重建面板，不自动花费预算')
@@ -180,6 +184,20 @@ def main(argv=None):
         elif args.command == 'artist-heat-refresh':
             from .artist_heat import fetch_iqiyi_snapshot
             result = fetch_iqiyi_snapshot(args.data_dir.resolve().parent)
+        elif args.command in ('market-research-list', 'market-research-import'):
+            from .market_research_service import MarketResearchService, decode_market_research_payload
+            research = MarketResearchService(args.data_dir.resolve().parent)
+            if args.command == 'market-research-list':
+                result = research.data()
+                emit(result)
+                return 0 if result.get('status') == 'ok' else 2
+            from .market_research import MAX_REQUEST_BYTES
+            if not 0 < args.input.stat().st_size <= MAX_REQUEST_BYTES:
+                raise ValueError('研究导入文件超过大小上限或为空。')
+            records = decode_market_research_payload(args.input.read_bytes())
+            status, result = research.write({'action': 'import', 'expected_revision': args.expected_revision, 'records': records})
+            emit(result)
+            return 0 if status == 200 else 2
         elif args.command == 'init':
             store.initialize(args.data_dir)
             result = {'status': 'initialized', 'data_dir': str(args.data_dir)}

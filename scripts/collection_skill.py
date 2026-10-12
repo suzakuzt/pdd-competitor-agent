@@ -2,6 +2,7 @@
 from __future__ import annotations
 import argparse
 import json
+import re
 import socket
 import sqlite3
 import sys
@@ -13,8 +14,11 @@ from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 PROJECT = Path(__file__).resolve().parents[1]
+if str(PROJECT) not in sys.path:
+    sys.path.insert(0, str(PROJECT))
 ACTIVE = {'queued', 'running', 'host_claiming', 'awaiting_host', 'awaiting_browser', 'validating'}
 PROGRESS_FIELDS = {'phase', 'stage', 'cards', 'batches', 'steps', 'elapsed_seconds',
+    'login_wait_seconds', 'login_timeout_seconds',
     'total', 'processed', 'completed', 'partial', 'failed', 'unprocessed',
     'image_total', 'image_saved', 'image_missing', 'sku_count', 'page_count', 'scroll_steps'}
 SKU_FIELDS = {'status', 'reason', 'message', 'total', 'completed', 'partial', 'failed',
@@ -32,7 +36,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def shops(project):
+def shops(project, *, include_deleted=False):
     project = Path(project).resolve()
     if not (project / 'pdd_monitor/collection_service.py').is_file():
         raise CollectionError('project_unavailable', '未找到原采集项目，请指定完整项目目录。')
@@ -43,11 +47,22 @@ def shops(project):
         connection.execute('PRAGMA query_only=ON')
         rows = connection.execute('SELECT s.shop_id,s.shop_name FROM shops s '
             'WHERE EXISTS(SELECT 1 FROM runs r WHERE r.shop_id=s.shop_id) ORDER BY s.shop_name').fetchall()
-    return [{'shop_id': row[0], 'shop_name': row[1]} for row in rows]
+    candidates = [{'shop_id': row[0], 'shop_name': row[1]} for row in rows]
+    if include_deleted:
+        return candidates
+    from pdd_monitor.shop_management import require_active_shop, ShopDeleted
+    active = []
+    for row in candidates:
+        try:
+            require_active_shop(project, row['shop_id'])
+        except ShopDeleted:
+            continue
+        active.append(row)
+    return active
 
 
-def resolve_shop(project, selector):
-    candidates = shops(project)
+def resolve_shop(project, selector, *, include_deleted=False):
+    candidates = shops(project, include_deleted=include_deleted)
     selector = selector.strip()
     matches = [shop for shop in candidates if selector in (shop['shop_id'], shop['shop_name'])]
     if len(matches) != 1:
@@ -133,6 +148,25 @@ def summary(shop, state, job=None):
     compact['images'] = {k: v for k, v in (job.get('image_summary') or {}).items()
                          if k in {'total', 'saved', 'missing', 'status'}}
     compact['sku'] = {k: v for k, v in (job.get('sku_summary') or {}).items() if k in SKU_FIELDS}
+    # A published page can independently confirm this saved immutable run.
+    # This reference is not permission to collect or a rewrite of the old job.
+    receipt = job.get('receipt') or {}
+    receipt = receipt if isinstance(receipt, dict) else {}
+    saved_run = receipt.get('new_run') or {}
+    saved_run = saved_run if isinstance(saved_run, dict) else {}
+    # daily-release-v1 binds identity on the receipt; older releases can carry
+    # it in new_run. Accept a complete pair, reject any conflicting pair.
+    references = [record for record in (receipt, saved_run)
+                  if 'run_id' in record or 'shop_id' in record]
+    if (job.get('kind') == 'shop' and job.get('status') == 'complete'
+            and receipt.get('ok') is True and receipt.get('status') == 'finished'
+            and references
+            and all(record.get('shop_id') == shop['shop_id']
+                    and isinstance(record.get('run_id'), str)
+                    and re.fullmatch(r'run_[0-9a-f]{24}', record['run_id'])
+                    for record in references)
+            and len({record['run_id'] for record in references}) == 1):
+        compact['saved_run_id'] = references[0]['run_id']
     verification = job.get('image_verification') or {}
     if verification:
         compact['images_verified'] = verification.get('verified') is True
@@ -143,7 +177,13 @@ def summary(shop, state, job=None):
 def run(args, client=None, sleeper=time.sleep, clock=time.monotonic):
     if args.command == 'shops':
         return {'shops': shops(args.project)}
-    shop = resolve_shop(args.project, args.shop)
+    shop = resolve_shop(args.project, args.shop, include_deleted=True)
+    if args.command == 'start':
+        from pdd_monitor.shop_management import require_active_shop, ShopDeleted
+        try:
+            require_active_shop(args.project, shop['shop_id'])
+        except ShopDeleted as error:
+            raise CollectionError('shop_deleted', str(error)) from error
     client = client or Client(args.port)
     state = validate_status_scope(client.status(shop['shop_id']), shop['shop_id'])
     if args.command in ('check', 'status'):
@@ -217,7 +257,7 @@ def main(argv=None):
     except CollectionError as error:
         result = {'status': 'unavailable', 'reason': error.reason, 'message': str(error)}
         code = 2
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, ValueError):
         result = {'status': 'unavailable', 'reason': 'project_read_failed', 'message': '无法读取原项目，未启动采集。'}
         code = 2
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
